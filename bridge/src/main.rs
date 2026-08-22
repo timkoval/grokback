@@ -1,0 +1,762 @@
+//! Thin host bridge for Grokback (SPEC §9).
+//! Lists `~/.grok/sessions`, hands back attach info, serves HTML artifacts.
+//! Does not embed xAI credentials.
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
+use std::net::SocketAddr;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
+use walkdir::WalkDir;
+
+#[derive(Parser, Debug, Clone)]
+#[command(name = "grokback-bridge")]
+struct Args {
+    /// Bind address. Use a Tailscale IP to reach from the phone.
+    #[arg(long, default_value = "127.0.0.1:7429")]
+    bind: SocketAddr,
+    /// Pairing bearer token (generated if omitted). Printed once at startup.
+    #[arg(long, env = "GROKBACK_BRIDGE_TOKEN")]
+    token: Option<String>,
+    /// `grok agent serve` WebSocket URL handed to the phone on attach.
+    #[arg(long, env = "GROKBACK_AGENT_WS", default_value = "ws://127.0.0.1:2419/ws")]
+    agent_ws: String,
+    /// Same secret as `GROK_AGENT_SECRET` / `--secret` on agent serve.
+    #[arg(long, env = "GROK_AGENT_SECRET")]
+    agent_secret: Option<String>,
+    /// Override Grok home (default `$GROK_HOME` or `~/.grok`).
+    #[arg(long, env = "GROK_HOME")]
+    grok_home: Option<PathBuf>,
+    /// Hostname shown in pairing payload.
+    #[arg(long, default_value = "desk")]
+    host_name: String,
+    /// Public ACP URL for the phone (Tailscale Serve). Defaults to --agent-ws.
+    #[arg(long, env = "GROKBACK_PAIR_WS")]
+    pair_ws: Option<String>,
+    /// Public bridge HTTP URL for the phone (Tailscale Serve).
+    #[arg(long, env = "GROKBACK_PAIR_BRIDGE")]
+    pair_bridge: Option<String>,
+    /// Only list/serve files under this directory (default `~/agent-artifacts`).
+    #[arg(long, env = "GROKBACK_ARTIFACTS_ROOT")]
+    artifacts_root: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct App {
+    token: String,
+    agent_ws: String,
+    agent_secret: String,
+    grok_home: PathBuf,
+    host_name: String,
+    pair_ws: String,
+    pair_bridge: String,
+    artifacts_root: PathBuf,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SessionObj {
+    id: String,
+    title: String,
+    cwd: String,
+    status: String,
+    updated_at: String,
+    has_pending_permission: bool,
+    model: Option<String>,
+    pid: Option<u32>,
+    serve_url: String,
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct NewSessionBody {
+    cwd: String,
+}
+
+#[derive(Deserialize)]
+struct ArtifactQuery {
+    session: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdatesQuery {
+    /// Byte offset into updates.jsonl. `-1` or omitted = jump to EOF (live follow).
+    after: Option<i64>,
+    /// Return a page of events whose last byte is <= this offset (older history).
+    before: Option<i64>,
+    /// Read this many bytes from EOF and keep the newest events (first paint).
+    tail: Option<u64>,
+}
+
+fn grok_home(args: &Args) -> PathBuf {
+    if let Some(p) = &args.grok_home {
+        return p.clone();
+    }
+    std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs_home().join(".grok"))
+}
+
+fn dirs_home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn authorized(headers: &HeaderMap, expected: &str) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|t| t == expected)
+}
+
+async fn require_auth(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<(), StatusCode> {
+    if authorized(&headers, &app.token) {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": true }))
+}
+
+fn read_sessions(app: &App) -> Vec<SessionObj> {
+    let root = app.grok_home.join("sessions");
+    let mut out = Vec::new();
+    if !root.is_dir() {
+        return out;
+    }
+    for entry in WalkDir::new(&root).max_depth(3).into_iter().filter_map(|e| e.ok()) {
+        if entry.file_name() != "summary.json" {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let id = v
+            .pointer("/info/id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let cwd = v
+            .pointer("/info/cwd")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let title = v
+            .get("generated_title")
+            .or_else(|| v.get("session_summary"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("untitled")
+            .to_string();
+        let updated = v
+            .get("last_active_at")
+            .or_else(|| v.get("updated_at"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let model = v
+            .get("current_model_id")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
+        let kind = v.get("session_kind").and_then(|x| x.as_str()).unwrap_or("");
+        let status = if kind == "subagent" {
+            "ended"
+        } else if v.get("last_active_at").is_some() {
+            "idle"
+        } else {
+            "unknown"
+        };
+        out.push(SessionObj {
+            id,
+            title,
+            cwd,
+            status: status.to_string(),
+            updated_at: updated,
+            has_pending_permission: false,
+            model,
+            pid: None,
+            serve_url: app.agent_ws.clone(),
+            kind: if kind.is_empty() { "session".to_string() } else { kind.to_string() },
+        });
+    }
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    out
+}
+
+async fn list_sessions(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<SessionObj>>, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    Ok(Json(read_sessions(&app)))
+}
+
+async fn new_session(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<NewSessionBody>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    Ok(Json(serde_json::json!({
+        "action": "acp_session_new",
+        "cwd": body.cwd,
+        "wsUrl": app.agent_ws,
+    })))
+}
+
+async fn attach(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    let found = read_sessions(&app).into_iter().find(|s| s.id == id);
+    Ok(Json(serde_json::json!({
+        "id": id,
+        "cwd": found.as_ref().map(|s| s.cwd.clone()),
+        "wsUrl": app.agent_ws,
+        "secret": app.agent_secret,
+        "title": found.as_ref().map(|s| s.title.clone()),
+        "model": found.as_ref().and_then(|s| s.model.clone()),
+    })))
+}
+
+async fn get_session(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<SessionObj>, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    read_sessions(&app)
+        .into_iter()
+        .find(|s| s.id == id)
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+fn artifacts_root(args: &Args) -> PathBuf {
+    args.artifacts_root
+        .clone()
+        .unwrap_or_else(|| dirs_home().join("agent-artifacts"))
+}
+
+fn under_root(root: &FsPath, path: &FsPath) -> bool {
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    let Ok(p) = path.canonicalize() else {
+        return false;
+    };
+    p.starts_with(root)
+}
+
+fn list_previewable(root: &FsPath) -> Vec<(String, PathBuf)> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let skip = [
+        "node_modules",
+        "target",
+        ".git",
+        "build",
+        ".gradle",
+        "__pycache__",
+        ".venv",
+    ];
+    WalkDir::new(root)
+        .max_depth(10)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !skip.iter().any(|s| name == *s)
+        })
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|ext| ext.to_ascii_lowercase())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.as_str(),
+                        "html" | "htm" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp"
+                    )
+                })
+        })
+        .map(|e| {
+            let p = e.path().to_path_buf();
+            (p.to_string_lossy().to_string(), p)
+        })
+        .take(200)
+        .collect()
+}
+
+async fn list_artifacts(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(q): Query<ArtifactQuery>,
+) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    let sid = q.session.unwrap_or_default();
+    let items = list_previewable(&app.artifacts_root)
+        .into_iter()
+        .map(|(id, p)| {
+            serde_json::json!({
+                "id": id,
+                "sessionId": sid,
+                "path": p.to_string_lossy(),
+                "mime": mime_of(&p),
+                "title": p.file_name().and_then(|n| n.to_str()).unwrap_or("artifact"),
+            })
+        })
+        .collect();
+    Ok(Json(items))
+}
+
+fn mime_of(p: &FsPath) -> &'static str {
+    match p.extension().and_then(|e| e.to_str()) {
+        Some("html") | Some("htm") => "text/html",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn get_artifact(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    let decoded = percent_decode(&id);
+    let path = PathBuf::from(&decoded);
+    if !path.is_absolute() || !path.is_file() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if !under_root(&app.artifacts_root, &path) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let bytes = std::fs::read(&path).map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime_of(&path))
+        .body(Body::from(bytes))
+        .unwrap())
+}
+
+fn percent_decode(s: &str) -> String {
+    let mut out = String::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(c) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16)
+            {
+                out.push(c as char);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn pairing_payload(app: &App) -> serde_json::Value {
+    serde_json::json!({
+        "grokback": 1,
+        "name": app.host_name,
+        "ws": app.pair_ws,
+        "secret": app.agent_secret,
+        "bridge": app.pair_bridge,
+        "bridgeToken": app.token,
+    })
+}
+
+fn print_pairing_qr(app: &App) {
+    let json = pairing_payload(app).to_string();
+    match qrcode::QrCode::new(json.as_bytes()) {
+        Ok(code) => {
+            let image = code
+                .render::<qrcode::render::unicode::Dense1x2>()
+                .dark_color(qrcode::render::unicode::Dense1x2::Dark)
+                .light_color(qrcode::render::unicode::Dense1x2::Light)
+                .build();
+            eprintln!("scan this QR in Grokback (ACP + bridge in one payload)");
+            eprintln!("{image}");
+        }
+        Err(e) => eprintln!("qr encode failed: {e}"),
+    }
+    if app.pair_ws.contains("127.0.0.1")
+        || app.pair_bridge.contains("127.0.0.1")
+        || app.pair_bridge.contains("0.0.0.0")
+    {
+        eprintln!("warning: pairing URLs are not reachable from a phone — pass --pair-ws / --pair-bridge");
+    }
+    eprintln!("pair ws:     {}", app.pair_ws);
+    eprintln!("pair bridge: {}", app.pair_bridge);
+}
+
+fn session_jsonl(app: &App, id: &str) -> Option<PathBuf> {
+    let root = app.grok_home.join("sessions");
+    WalkDir::new(root)
+        .max_depth(4)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .find(|e| {
+            e.file_name() == "updates.jsonl"
+                && e.path()
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| n == id)
+        })
+        .map(|e| e.into_path())
+}
+
+const JSONL_WINDOW: u64 = 384 * 1024;
+const JSONL_WINDOW_MAX: u64 = 8 * 1024 * 1024;
+const JSONL_LIMIT: usize = 40;
+
+struct JsonlPage {
+    start: u64,
+    after: u64,
+    events: Vec<serde_json::Value>,
+}
+
+fn skip_to_line(file: &mut std::fs::File, guessed: u64) -> std::io::Result<u64> {
+    if guessed == 0 {
+        file.seek(SeekFrom::Start(0))?;
+        return Ok(0);
+    }
+    // Live follow passes the byte after a complete line (or EOF). That is
+    // already a line start — do not skip the next record. Only discard a
+    // torn line when the cursor landed in the middle of one.
+    file.seek(SeekFrom::Start(guessed - 1))?;
+    let mut prev = [0u8; 1];
+    let n = file.read(&mut prev)?;
+    if n == 1 && prev[0] == b'\n' {
+        return Ok(guessed);
+    }
+    let mut buf = [0u8; 1024];
+    let mut skipped = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(guessed + skipped);
+        }
+        if let Some(i) = buf[..n].iter().position(|&b| b == b'\n') {
+            return Ok(guessed + skipped + i as u64 + 1);
+        }
+        skipped += n as u64;
+    }
+}
+
+fn parse_update_lines(complete: &str, start: u64) -> Vec<(u64, u64, serde_json::Value)> {
+    let mut pos = start;
+    let mut out = Vec::new();
+    for line in complete.lines() {
+        let end = pos + line.len() as u64 + 1;
+        // Tool dumps are multi-MB jsonl rows; skip them so history pages stay
+        // small and the phone WS does not get reset mid-read.
+        if line.len() <= 256 * 1024 {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                if method == "session/update" || method == "_x.ai/session/update" {
+                    if let Some(params) = v.get("params") {
+                        if is_transcript_params(params) {
+                            out.push((pos, end, params.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        pos = end;
+    }
+    out
+}
+
+fn is_transcript_params(params: &serde_json::Value) -> bool {
+    let kind = params
+        .get("update")
+        .and_then(|u| u.get("sessionUpdate"))
+        .and_then(|k| k.as_str())
+        .unwrap_or("");
+    matches!(
+        kind,
+        "user_message_chunk" | "agent_message_chunk" | "turn_completed"
+    )
+}
+
+fn read_rows(
+    file: &mut std::fs::File,
+    from: u64,
+    to: u64,
+) -> std::io::Result<Vec<(u64, u64, serde_json::Value)>> {
+    let from = skip_to_line(file, from)?;
+    if from >= to {
+        return Ok(vec![]);
+    }
+    file.seek(SeekFrom::Start(from))?;
+    let mut buf = vec![0u8; (to.saturating_sub(from)) as usize];
+    let n = file.read(&mut buf)?;
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf);
+    let consumed = text.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    Ok(parse_update_lines(&text[..consumed], from))
+}
+
+fn page_from_rows(mut rows: Vec<(u64, u64, serde_json::Value)>, newest: bool, limit: usize) -> JsonlPage {
+    if rows.len() > limit {
+        if newest {
+            rows = rows.split_off(rows.len() - limit);
+        } else {
+            rows.truncate(limit);
+        }
+    }
+    let start = rows.first().map(|r| r.0).unwrap_or(0);
+    let after = rows.last().map(|r| r.1).unwrap_or(start);
+    JsonlPage {
+        start,
+        after,
+        events: rows.into_iter().map(|r| r.2).collect(),
+    }
+}
+
+fn page_before(
+    file: &mut std::fs::File,
+    before: u64,
+    limit: usize,
+) -> std::io::Result<JsonlPage> {
+    let mut window = JSONL_WINDOW;
+    loop {
+        let from = before.saturating_sub(window);
+        let rows = read_rows(file, from, before)?;
+        let mut page = page_from_rows(rows, true, limit);
+        if page.events.len() >= limit {
+            return Ok(page);
+        }
+        if from == 0 || window >= JSONL_WINDOW_MAX || window >= before {
+            if page.events.is_empty() {
+                page.start = from;
+                page.after = before;
+            }
+            return Ok(page);
+        }
+        window = window
+            .saturating_mul(2)
+            .max(window + JSONL_WINDOW)
+            .min(JSONL_WINDOW_MAX);
+    }
+}
+
+async fn tail_updates(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<UpdatesQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    let empty = || {
+        Json(serde_json::json!({ "start": 0, "after": 0, "events": [] }))
+    };
+    let Some(path) = session_jsonl(&app, &id) else {
+        return Ok(empty());
+    };
+    let mut file = std::fs::File::open(&path).map_err(|_| StatusCode::NOT_FOUND)?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let page = if let Some(tail) = q.tail.filter(|t| *t > 0) {
+        let from = len.saturating_sub(tail.max(JSONL_WINDOW));
+        let rows = read_rows(&mut file, from, len).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut p = page_from_rows(rows, true, JSONL_LIMIT);
+        p.after = len;
+        p
+    } else if let Some(before) = q.before.filter(|b| *b > 0) {
+        let end = (before as u64).min(len);
+        page_before(&mut file, end, JSONL_LIMIT).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    } else {
+        let after = q.after.unwrap_or(-1);
+        let start = if after < 0 { len } else { after as u64 };
+        if start >= len {
+            JsonlPage {
+                start: len,
+                after: len,
+                events: vec![],
+            }
+        } else {
+            let rows = read_rows(&mut file, start, len).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            page_from_rows(rows, false, 250)
+        }
+    };
+    Ok(Json(serde_json::json!({
+        "start": page.start,
+        "after": page.after,
+        "events": page.events,
+    })))
+}
+
+async fn pairing_qr(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    Ok(Json(pairing_payload(app.as_ref())))
+}
+
+async fn pairing_approve(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[tokio::main]
+async fn main() {
+    let args = Args::parse();
+    let token = args
+        .token
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string().replace('-', ""));
+    let agent_secret = args.agent_secret.clone().unwrap_or_default();
+    let grok = grok_home(&args);
+    let pair_ws = args.pair_ws.clone().unwrap_or_else(|| args.agent_ws.clone());
+    let pair_bridge = args.pair_bridge.clone().unwrap_or_else(|| {
+        format!("http://{}", args.bind)
+    });
+    let artifacts = artifacts_root(&args);
+    let app = Arc::new(App {
+        token: token.clone(),
+        agent_ws: args.agent_ws.clone(),
+        agent_secret,
+        grok_home: grok,
+        host_name: args.host_name.clone(),
+        pair_ws,
+        pair_bridge,
+        artifacts_root: artifacts.clone(),
+    });
+
+    let router = Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/sessions", get(list_sessions).post(new_session))
+        .route("/v1/sessions/{id}", get(get_session))
+        .route("/v1/sessions/{id}/attach", post(attach))
+        .route("/v1/sessions/{id}/updates", get(tail_updates))
+        .route("/v1/artifacts", get(list_artifacts))
+        .route("/v1/artifacts/{id}", get(get_artifact))
+        .route("/v1/pairing/qr", get(pairing_qr))
+        .route("/v1/pairing/approve", post(pairing_approve))
+        .with_state(app.clone());
+
+    let listener = tokio::net::TcpListener::bind(args.bind)
+        .await
+        .expect("bind");
+    eprintln!("grokback-bridge http://{}/v1/health", args.bind);
+    eprintln!("artifacts: {}", artifacts.display());
+    print_pairing_qr(app.as_ref());
+    axum::serve(listener, router).await.expect("serve");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn update_line(tag: &str) -> String {
+        format!(
+            r#"{{"method":"session/update","params":{{"sessionId":"s","update":{{"sessionUpdate":"user_message_chunk","content":{{"type":"text","text":"{tag}"}}}}}}}}"#
+        )
+    }
+
+    fn write_jsonl(lines: &[String]) -> (std::fs::File, Vec<u64>) {
+        let path = std::env::temp_dir().join(format!(
+            "grokback-jsonl-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut f = std::fs::File::create(&path).unwrap();
+        let mut offsets = vec![0u64];
+        for line in lines {
+            writeln!(f, "{line}").unwrap();
+            offsets.push(f.metadata().unwrap().len());
+        }
+        f.flush().unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        (file, offsets)
+    }
+
+    fn event_text(page: &JsonlPage) -> Vec<String> {
+        page.events
+            .iter()
+            .filter_map(|p| {
+                p.pointer("/update/content/text")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn page_before_skips_giant_line() {
+        let small_a = update_line("a");
+        let giant = update_line(&"x".repeat(500 * 1024));
+        let small_b = update_line("b");
+        let (mut file, offsets) = write_jsonl(&[small_a, giant, small_b]);
+        let before_b = offsets[2];
+        let page = page_before(&mut file, before_b, 40).unwrap();
+        assert!(
+            !page.events.is_empty(),
+            "older page must not go empty across a giant jsonl line"
+        );
+        assert!(page.start < before_b);
+    }
+
+    #[test]
+    fn follow_from_line_boundary_keeps_next_user() {
+        let a = update_line("hist");
+        let b = update_line("live-user");
+        let c = update_line("live-grok");
+        let (mut file, offsets) = write_jsonl(&[a, b, c]);
+        // offsets[1] is the byte after `hist` — live follow cursor after attach.
+        let rows = read_rows(&mut file, offsets[1], offsets[3]).unwrap();
+        let page = page_from_rows(rows, false, 250);
+        assert_eq!(event_text(&page), vec!["live-user", "live-grok"]);
+    }
+
+    #[test]
+    fn mid_line_cursor_still_skips_torn_record() {
+        let a = update_line("keep");
+        let b = update_line("drop-partial");
+        let c = update_line("next");
+        let (mut file, offsets) = write_jsonl(&[a, b, c]);
+        let mid = offsets[1] + 8; // inside the second line
+        let rows = read_rows(&mut file, mid, offsets[3]).unwrap();
+        let page = page_from_rows(rows, false, 250);
+        assert_eq!(event_text(&page), vec!["next"]);
+    }
+}
+
+

@@ -1,0 +1,20 @@
+# grokback-bridge
+
+Rust helper (SPEC §9). Lists `~/.grok/sessions`, returns attach info, serves preview files under `~/agent-artifacts` (override `--artifacts-root`).
+
+```bash
+export GROK_AGENT_SECRET=devsecret-change-me
+cargo run --release -- --bind 0.0.0.0:7429 \
+  --agent-ws ws://127.0.0.1:2419/ws
+```
+
+Bearer token is printed once at startup (`GROKBACK_BRIDGE_TOKEN` to set it).
+
+```
+GET  /v1/health
+GET  /v1/sessions
+POST /v1/sessions/{id}/attach
+GET  /v1/artifacts?session=<id>   # html/svg/images under ~/agent-artifacts
+GET  /v1/artifacts/{urlencoded-path}  # only if the path is under that root
+GET  /v1/sessions/{id}/updates?after=<byte|-1>   # tail updates.jsonl (live TUI follow)
+```

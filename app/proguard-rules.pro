@@ -1,0 +1,1 @@
+# No minify in MVP.

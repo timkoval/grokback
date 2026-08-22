@@ -84,16 +84,14 @@ Then pair with `wss://<magicdns>.ts.net:8443/ws` and `https://<magicdns>.ts.net:
 
 ### Bridge (session list + artifacts + QR)
 
+Copy `bridge/grokback-bridge.toml.example` to `bridge/grokback-bridge.toml` (gitignored). Put `agent_secret`, Tailscale URLs, and `apk` there. Then:
+
 ```bash
-export GROK_AGENT_SECRET=devsecret-change-me
-cargo run --manifest-path bridge/Cargo.toml --release -- \
-  --bind 0.0.0.0:7429 \
-  --agent-ws wss://<magicdns>.ts.net:8443/ws \
-  --pair-ws  wss://<magicdns>.ts.net:8443/ws \
-  --pair-bridge https://<magicdns>.ts.net:8444
+bridge/target/release/grokback-bridge
+# or: grokback-bridge /path/to/grokback-bridge.toml
 ```
 
-Pass public Serve URLs in `--pair-ws` / `--pair-bridge`, not `127.0.0.1`. The process prints the bearer token once (`GROKBACK_BRIDGE_TOKEN` to pin it).
+CLI flags and env still override the file. Pass public Serve URLs in `pair_ws` / `pair_bridge`, not `127.0.0.1`. The process prints the bearer token once (`token` in the TOML, or `GROKBACK_BRIDGE_TOKEN`).
 
 ```
 GET  /v1/health
@@ -118,6 +116,22 @@ JDK 17+ and an Android SDK. Point `local.properties` at the SDK (`sdk.dir=…`).
 Install `app/build/outputs/apk/debug/app-debug.apk`. Package id is `dev.grokback.app`.
 
 Xiaomi / HyperOS: enable **Install via USB** (and USB debugging) or sideload fails with `INSTALL_FAILED_USER_RESTRICTED`.
+
+## Self-update (Tailscale)
+
+The phone can install a newer APK from the **same bridge** you already pair with. In-place update (pairing stays). Android will still show a system confirm; silent install is not possible.
+
+1. Build the APK on the host (`./gradlew :app:assembleDebug`). Bump `versionCode` in `app/build.gradle.kts` for each drop.
+2. Set `apk = "…/app-debug.apk"` in `grokback-bridge.toml` (Gradle writes `output-metadata.json` next to the APK). Override with `apk_version_code` / `apk_version_name` if you copied the APK away from that metadata.
+
+3. On the phone: **settings → check → install**. First time, allow **Install unknown apps** for Grokback (Xiaomi: also that toggle, not only Install via USB).
+
+```
+GET /v1/app/latest   # { available, versionCode, versionName, sha256, size }
+GET /v1/app/apk
+```
+
+Same `Authorization: Bearer` as the rest of the bridge. Restart the bridge after replacing the APK so it re-reads metadata.
 
 ## Settings
 

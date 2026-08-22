@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Text
@@ -14,16 +16,21 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.content.Context
 
 @Composable
 fun SettingsScreen(
     state: UiState,
     onAutoScroll: (Boolean) -> Unit,
+    onCheckUpdate: () -> Unit,
+    onInstallUpdate: (Context) -> Unit,
     onBack: () -> Unit,
 ) {
+    val ctx = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -69,6 +76,67 @@ fun SettingsScreen(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                 )
+            }
+        }
+        Text(
+            "app",
+            color = FgDim,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+        )
+        Text(
+            "installed  ${state.installedVersionName}  (${state.installedVersionCode})",
+            color = Fg,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 13.sp,
+        )
+        val host = state.hostApp
+        when {
+            host == null -> Text(
+                if (state.bridgeUrl.isBlank()) "pair a bridge to check host apk"
+                else "host apk  unknown",
+                color = FgDim,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+            )
+            !host.available -> Text(
+                "host has no apk  (bridge --apk)",
+                color = FgDim,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+            )
+            state.updateReady -> Text(
+                "host  ${host.versionName}  (${host.versionCode})",
+                color = Green,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
+            )
+            else -> Text(
+                "host  ${host.versionName}  (${host.versionCode})  ·  up to date",
+                color = FgDim,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
+            )
+        }
+        if (state.updateBusy) {
+            val total = state.updateTotal
+            val pct = if (total > 0) "  ${state.updateBytes * 100 / total}%" else ""
+            Text("downloading$pct", color = Amber, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        }
+        if (state.updateError != null) {
+            Text(state.updateError, color = Red, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = onCheckUpdate) {
+                Text("check", color = FgDim, fontFamily = FontFamily.Monospace)
+            }
+            if (state.updateReady && !state.updateBusy) {
+                Button(
+                    onClick = { onInstallUpdate(ctx) },
+                    colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Bg),
+                ) {
+                    Text("install ${state.hostApp?.versionName}", fontFamily = FontFamily.Monospace)
+                }
             }
         }
     }

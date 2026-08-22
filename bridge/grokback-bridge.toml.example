@@ -1,0 +1,31 @@
+# Copy to grokback-bridge.toml (gitignored) or ~/.grok/grokback-bridge.toml
+#   cp grokback-bridge.toml.example grokback-bridge.toml
+#
+# CLI flags and env still win over this file.
+#   grokback-bridge
+#   grokback-bridge /path/to/grokback-bridge.toml
+#   GROKBACK_BRIDGE_CONFIG=/path/to/grokback-bridge.toml grokback-bridge
+
+bind = "0.0.0.0:7429"
+host_name = "desk"
+
+# Same secret as `grok agent serve --secret`.
+agent_secret = "devsecret-change-me"
+
+# Local ACP socket the bridge uses to talk to grok (optional).
+# agent_ws = "ws://127.0.0.1:2419/ws"
+
+# Public URLs printed in the pairing QR (Tailscale Serve).
+pair_ws = "wss://<magicdns>.ts.net:8443/ws"
+pair_bridge = "https://<magicdns>.ts.net:8444"
+
+# Pin the pairing bearer; omit to generate one at startup.
+# token = "replace-me"
+
+# Debug APK for in-app updates (sibling output-metadata.json supplies version).
+apk = "/path/to/app-debug.apk"
+# apk_version_code = 3
+# apk_version_name = "0.2.1"
+
+# grok_home = "/home/you/.grok"
+# artifacts_root = "/home/you/agent-artifacts"

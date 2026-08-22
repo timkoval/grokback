@@ -102,6 +102,8 @@ class MainActivity : FragmentActivity() {
                         Screen.Settings -> SettingsScreen(
                             state = state,
                             onAutoScroll = vm::onAutoScroll,
+                            onCheckUpdate = vm::checkAppUpdate,
+                            onInstallUpdate = vm::installHostApk,
                             onBack = vm::closeSettings,
                         )
                         Screen.Session -> SessionScreen(

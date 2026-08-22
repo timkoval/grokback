@@ -25,6 +25,9 @@ import dev.grokback.app.data.TranscriptKind
 import dev.grokback.app.data.TranscriptPayload
 import dev.grokback.app.data.hiddenUserEcho
 import dev.grokback.app.service.KeepAliveService
+import dev.grokback.app.update.AppUpdate
+import dev.grokback.app.update.HostAppRelease
+import android.content.Context
 import java.util.UUID
 import kotlin.math.min
 import kotlinx.coroutines.Dispatchers
@@ -97,7 +100,19 @@ data class UiState(
     val turnTokens: Long? = null,
     val contextSheetOpen: Boolean = false,
     val contextBreakdown: ContextBreakdown = ContextBreakdown(),
+    val installedVersionCode: Long = 0,
+    val installedVersionName: String = "",
+    val hostApp: HostAppRelease? = null,
+    val updateBusy: Boolean = false,
+    val updateError: String? = null,
+    val updateBytes: Long = 0,
+    val updateTotal: Long = 0,
 ) {
+    val updateReady: Boolean
+        get() {
+            val h = hostApp ?: return false
+            return h.available && h.versionCode > installedVersionCode
+        }
     val contextPct: Float?
         get() {
             val u = tokensUsed ?: return null
@@ -135,6 +150,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     private val _state = MutableStateFlow(
         UiState(
+            screen = if (store.hasHost()) Screen.Home else Screen.Pairing,
             hostName = store.hostName.ifBlank { "desk" },
             wsUrl = store.wsUrl.ifBlank { "ws://127.0.0.1:2419/ws" },
             secret = store.secret,
@@ -146,6 +162,8 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             biometric = store.biometric,
             unlocked = !store.biometric,
             autoScroll = store.autoScroll,
+            installedVersionCode = AppUpdate.installedCode(application),
+            installedVersionName = AppUpdate.installedName(application),
             sessions = store.loadCache().map { it.toRef() },
             commands = listOf(
                 SlashCommand("cancel", "client", "session/cancel"),
@@ -177,6 +195,9 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         eventsJob = viewModelScope.launch {
             client.events.collect { ev -> handleEvent(ev) }
         }
+        if (store.hasHost()) {
+            refreshSessions()
+        }
     }
 
     fun unlock() = _state.update { it.copy(unlocked = true) }
@@ -197,8 +218,54 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         store.autoScroll = v
         _state.update { it.copy(autoScroll = v) }
     }
-    fun openSettings() = _state.update { it.copy(screen = Screen.Settings) }
+    fun openSettings() {
+        _state.update { it.copy(screen = Screen.Settings, updateError = null) }
+        checkAppUpdate()
+    }
     fun closeSettings() = _state.update { it.copy(screen = Screen.Home) }
+
+    fun checkAppUpdate() {
+        val s = _state.value
+        if (s.bridgeUrl.isBlank() || s.bridgeToken.isBlank()) return
+        viewModelScope.launch {
+            val rel = runCatching { bridge.appLatest(s.bridgeUrl, s.bridgeToken) }.getOrNull()
+            _state.update { it.copy(hostApp = rel) }
+        }
+    }
+
+    fun installHostApk(ctx: Context) {
+        val s = _state.value
+        val rel = s.hostApp ?: return
+        if (!rel.available || rel.versionCode <= s.installedVersionCode) return
+        if (s.bridgeUrl.isBlank() || s.bridgeToken.isBlank()) return
+        if (AppUpdate.needsUnknownSources(ctx)) {
+            AppUpdate.openUnknownSources(ctx)
+            _state.update { it.copy(updateError = "allow install unknown apps for grokback, then tap install again") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(updateBusy = true, updateError = null, updateBytes = 0, updateTotal = rel.size) }
+            try {
+                val dest = AppUpdate.cacheApk(appCtx)
+                bridge.downloadApk(s.bridgeUrl, s.bridgeToken, dest) { written, total ->
+                    _state.update { st -> st.copy(updateBytes = written, updateTotal = if (total > 0) total else st.updateTotal) }
+                }
+                val want = rel.sha256?.lowercase()?.takeIf { it.length == 64 }
+                if (want != null) {
+                    val got = AppUpdate.sha256(dest)
+                    if (got != want) {
+                        dest.delete()
+                        _state.update { it.copy(updateBusy = false, updateError = "apk sha256 mismatch") }
+                        return@launch
+                    }
+                }
+                AppUpdate.promptInstall(ctx, dest)
+                _state.update { it.copy(updateBusy = false) }
+            } catch (e: Exception) {
+                _state.update { it.copy(updateBusy = false, updateError = e.message ?: "download failed") }
+            }
+        }
+    }
     fun onComposer(v: String) {
         if (v == "/") {
             _state.update { it.copy(composer = v, paletteOpen = true) }
@@ -303,6 +370,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 .distinctBy { it.id }
                 .sortedByDescending { it.updatedAt }
             _state.update { it.copy(sessions = merged) }
+            checkAppUpdate()
         }
     }
 

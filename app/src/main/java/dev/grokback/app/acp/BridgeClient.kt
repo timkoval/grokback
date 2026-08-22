@@ -2,11 +2,13 @@ package dev.grokback.app.acp
 
 import dev.grokback.app.data.SessionRef
 import dev.grokback.app.data.SessionStatus
+import dev.grokback.app.update.HostAppRelease
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -119,6 +121,71 @@ class BridgeClient(
                 arr.mapNotNull { it as? JsonObject }
             }
         }
+
+    suspend fun appLatest(base: String, token: String): HostAppRelease? = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(join(base, "/v1/app/latest"))
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val o = json.parseToJsonElement(resp.body?.string().orEmpty()) as? JsonObject
+                    ?: return@use null
+                val available = o["available"]?.jsonPrimitive?.booleanOrNull
+                    ?: (o["versionCode"] != null)
+                if (!available) return@use HostAppRelease(available = false)
+                HostAppRelease(
+                    available = true,
+                    versionCode = o["versionCode"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    versionName = o.str("versionName").orEmpty(),
+                    sha256 = o.str("sha256"),
+                    size = o["size"]?.jsonPrimitive?.longOrNull ?: 0L,
+                )
+            }
+        }.getOrNull()
+    }
+
+    suspend fun downloadApk(
+        base: String,
+        token: String,
+        dest: java.io.File,
+        onProgress: (Long, Long) -> Unit,
+    ): Unit = withContext(Dispatchers.IO) {
+        val dl = OkHttpClient.Builder()
+            .callTimeout(0, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.SECONDS)
+            .build()
+        val req = Request.Builder()
+            .url(join(base, "/v1/app/apk"))
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        dl.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("apk download ${resp.code}")
+            val total = resp.body?.contentLength() ?: -1L
+            dest.parentFile?.mkdirs()
+            val tmp = java.io.File(dest.path + ".part")
+            tmp.outputStream().use { out ->
+                val src = resp.body?.byteStream() ?: error("empty apk")
+                val buf = ByteArray(64 * 1024)
+                var written = 0L
+                while (true) {
+                    val n = src.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    written += n
+                    onProgress(written, total)
+                }
+            }
+            if (!tmp.renameTo(dest)) {
+                dest.delete()
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
 
     suspend fun artifactBytes(base: String, token: String, id: String): Pair<String, ByteArray>? =
         withContext(Dispatchers.IO) {

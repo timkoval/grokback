@@ -136,6 +136,18 @@ fun SessionListScreen(
         if (state.error != null) {
             Text(state.error, color = Red, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
         }
+        if (state.updateReady) {
+            Text(
+                "update  ${state.hostApp?.versionName}  ·  settings",
+                color = Green,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onSettings)
+                    .padding(vertical = 4.dp),
+            )
+        }
         Row {
             TextButton(onClick = onPairing) { Text("hosts", color = FgDim, fontFamily = FontFamily.Monospace) }
             TextButton(onClick = onSettings) { Text("settings", color = FgDim, fontFamily = FontFamily.Monospace) }

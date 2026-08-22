@@ -68,6 +68,9 @@ class PairingStore(context: Context) {
         get() = prefs.getString(KEY_QUEUE, "") ?: ""
         set(value) { prefs.edit().putString(KEY_QUEUE, value).apply() }
 
+    fun hasHost(): Boolean =
+        secret.isNotBlank() && wsUrl.isNotBlank()
+
     var autoScroll: Boolean
         get() = prefs.getBoolean(KEY_AUTOSCROLL, true)
         set(value) { prefs.edit().putBoolean(KEY_AUTOSCROLL, value).apply() }

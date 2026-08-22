@@ -19,15 +19,21 @@ use walkdir::WalkDir;
 #[derive(Parser, Debug, Clone)]
 #[command(name = "grokback-bridge")]
 struct Args {
+    /// TOML config (`GROKBACK_BRIDGE_CONFIG`). Flags override the file.
+    #[arg(short, long, env = "GROKBACK_BRIDGE_CONFIG")]
+    config: Option<PathBuf>,
+    /// Same as `--config` (positional).
+    #[arg(value_name = "CONFIG")]
+    config_positional: Option<PathBuf>,
     /// Bind address. Use a Tailscale IP to reach from the phone.
-    #[arg(long, default_value = "127.0.0.1:7429")]
-    bind: SocketAddr,
+    #[arg(long)]
+    bind: Option<SocketAddr>,
     /// Pairing bearer token (generated if omitted). Printed once at startup.
     #[arg(long, env = "GROKBACK_BRIDGE_TOKEN")]
     token: Option<String>,
     /// `grok agent serve` WebSocket URL handed to the phone on attach.
-    #[arg(long, env = "GROKBACK_AGENT_WS", default_value = "ws://127.0.0.1:2419/ws")]
-    agent_ws: String,
+    #[arg(long, env = "GROKBACK_AGENT_WS")]
+    agent_ws: Option<String>,
     /// Same secret as `GROK_AGENT_SECRET` / `--secret` on agent serve.
     #[arg(long, env = "GROK_AGENT_SECRET")]
     agent_secret: Option<String>,
@@ -35,8 +41,8 @@ struct Args {
     #[arg(long, env = "GROK_HOME")]
     grok_home: Option<PathBuf>,
     /// Hostname shown in pairing payload.
-    #[arg(long, default_value = "desk")]
-    host_name: String,
+    #[arg(long)]
+    host_name: Option<String>,
     /// Public ACP URL for the phone (Tailscale Serve). Defaults to --agent-ws.
     #[arg(long, env = "GROKBACK_PAIR_WS")]
     pair_ws: Option<String>,
@@ -46,6 +52,49 @@ struct Args {
     /// Only list/serve files under this directory (default `~/agent-artifacts`).
     #[arg(long, env = "GROKBACK_ARTIFACTS_ROOT")]
     artifacts_root: Option<PathBuf>,
+    /// APK the phone can self-update from (`GROKBACK_APK`). File or a directory
+    /// containing `app-debug.apk`. Version comes from sibling
+    /// `output-metadata.json` unless overridden.
+    #[arg(long, env = "GROKBACK_APK")]
+    apk: Option<PathBuf>,
+    #[arg(long, env = "GROKBACK_APK_VERSION_CODE")]
+    apk_version_code: Option<i64>,
+    #[arg(long, env = "GROKBACK_APK_VERSION_NAME")]
+    apk_version_name: Option<String>,
+}
+
+/// On-disk config. CLI / env win over these keys. Never commit a filled copy.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileConfig {
+    bind: Option<String>,
+    token: Option<String>,
+    agent_ws: Option<String>,
+    #[serde(alias = "GROK_AGENT_SECRET")]
+    agent_secret: Option<String>,
+    grok_home: Option<PathBuf>,
+    host_name: Option<String>,
+    pair_ws: Option<String>,
+    pair_bridge: Option<String>,
+    artifacts_root: Option<PathBuf>,
+    apk: Option<PathBuf>,
+    apk_version_code: Option<i64>,
+    apk_version_name: Option<String>,
+}
+
+struct Settings {
+    bind: SocketAddr,
+    token: Option<String>,
+    agent_ws: String,
+    agent_secret: Option<String>,
+    grok_home: Option<PathBuf>,
+    host_name: String,
+    pair_ws: Option<String>,
+    pair_bridge: Option<String>,
+    artifacts_root: Option<PathBuf>,
+    apk: Option<PathBuf>,
+    apk_version_code: Option<i64>,
+    apk_version_name: Option<String>,
 }
 
 #[derive(Clone)]
@@ -58,6 +107,18 @@ struct App {
     pair_ws: String,
     pair_bridge: String,
     artifacts_root: PathBuf,
+    apk: Option<PathBuf>,
+    apk_version_code: Option<i64>,
+    apk_version_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ApkInfo {
+    path: PathBuf,
+    version_code: i64,
+    version_name: String,
+    size: u64,
+    sha256: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -95,13 +156,63 @@ struct UpdatesQuery {
     tail: Option<u64>,
 }
 
-fn grok_home(args: &Args) -> PathBuf {
-    if let Some(p) = &args.grok_home {
+fn grok_home(override_path: Option<&PathBuf>) -> PathBuf {
+    if let Some(p) = override_path {
         return p.clone();
     }
     std::env::var_os("GROK_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs_home().join(".grok"))
+}
+
+fn load_file_config(path: &FsPath) -> FileConfig {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        panic!("read config {}: {e}", path.display())
+    });
+    toml::from_str(&text).unwrap_or_else(|e| panic!("parse config {}: {e}", path.display()))
+}
+
+fn discover_config(args: &Args) -> Option<PathBuf> {
+    if let Some(p) = args.config.clone().or(args.config_positional.clone()) {
+        return Some(p);
+    }
+    let candidates = [
+        PathBuf::from("grokback-bridge.toml"),
+        PathBuf::from("bridge/grokback-bridge.toml"),
+        dirs_home().join(".grok").join("grokback-bridge.toml"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn pick<T>(cli: Option<T>, file: Option<T>) -> Option<T> {
+    cli.or(file)
+}
+
+fn merge_settings(args: Args, file: FileConfig) -> Settings {
+    let bind = args
+        .bind
+        .or_else(|| {
+            file.bind.as_deref().map(|s| {
+                s.parse::<SocketAddr>()
+                    .unwrap_or_else(|e| panic!("config bind {s:?}: {e}"))
+            })
+        })
+        .unwrap_or_else(|| "127.0.0.1:7429".parse().unwrap());
+    Settings {
+        bind,
+        token: pick(args.token, file.token),
+        agent_ws: pick(args.agent_ws, file.agent_ws)
+            .unwrap_or_else(|| "ws://127.0.0.1:2419/ws".into()),
+        agent_secret: pick(args.agent_secret, file.agent_secret),
+        grok_home: pick(args.grok_home, file.grok_home),
+        host_name: pick(args.host_name, file.host_name).unwrap_or_else(|| "desk".into()),
+        pair_ws: pick(args.pair_ws, file.pair_ws),
+        pair_bridge: pick(args.pair_bridge, file.pair_bridge),
+        artifacts_root: pick(args.artifacts_root, file.artifacts_root),
+        apk: pick(args.apk, file.apk),
+        apk_version_code: pick(args.apk_version_code, file.apk_version_code),
+        apk_version_name: pick(args.apk_version_name, file.apk_version_name),
+    }
 }
 
 fn dirs_home() -> PathBuf {
@@ -126,8 +237,11 @@ async fn require_auth(State(app): State<Arc<App>>, headers: HeaderMap) -> Result
     }
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true }))
+async fn health(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "apk": inspect_apk(app.as_ref()).is_some(),
+    }))
 }
 
 fn read_sessions(app: &App) -> Vec<SessionObj> {
@@ -251,9 +365,9 @@ async fn get_session(
         .ok_or(StatusCode::NOT_FOUND)
 }
 
-fn artifacts_root(args: &Args) -> PathBuf {
-    args.artifacts_root
-        .clone()
+fn artifacts_root(override_path: Option<&PathBuf>) -> PathBuf {
+    override_path
+        .cloned()
         .unwrap_or_else(|| dirs_home().join("agent-artifacts"))
 }
 
@@ -359,6 +473,131 @@ async fn get_artifact(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_of(&path))
+        .body(Body::from(bytes))
+        .unwrap())
+}
+
+fn inspect_apk(app: &App) -> Option<ApkInfo> {
+    let raw = app.apk.as_ref()?;
+    let path = resolve_apk_path(raw)?;
+    let (mut code, mut name) = read_gradle_metadata(&path);
+    if let Some(c) = app.apk_version_code {
+        code = Some(c);
+    }
+    if let Some(n) = &app.apk_version_name {
+        name = Some(n.clone());
+    }
+    let version_code = code?;
+    let version_name = name.unwrap_or_else(|| version_code.to_string());
+    let size = std::fs::metadata(&path).ok()?.len();
+    let sha256 = sha256_file(&path).ok()?;
+    Some(ApkInfo {
+        path,
+        version_code,
+        version_name,
+        size,
+        sha256,
+    })
+}
+
+fn resolve_apk_path(raw: &FsPath) -> Option<PathBuf> {
+    if raw.is_file() {
+        return Some(raw.to_path_buf());
+    }
+    if raw.is_dir() {
+        let named = raw.join("app-debug.apk");
+        if named.is_file() {
+            return Some(named);
+        }
+        return std::fs::read_dir(raw).ok()?.filter_map(|e| e.ok()).find_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("apk") {
+                Some(p)
+            } else {
+                None
+            }
+        });
+    }
+    None
+}
+
+fn read_gradle_metadata(apk: &FsPath) -> (Option<i64>, Option<String>) {
+    let Some(dir) = apk.parent() else {
+        return (None, None);
+    };
+    match std::fs::read_to_string(dir.join("output-metadata.json")) {
+        Ok(text) => parse_gradle_output_metadata(&text),
+        Err(_) => (None, None),
+    }
+}
+
+fn parse_gradle_output_metadata(text: &str) -> (Option<i64>, Option<String>) {
+    let v: serde_json::Value = serde_json::from_str(text).unwrap_or(serde_json::Value::Null);
+    let el = v
+        .get("elements")
+        .and_then(|e| e.as_array())
+        .and_then(|a| a.first());
+    let code = el
+        .and_then(|e| e.get("versionCode"))
+        .and_then(|n| n.as_i64())
+        .or_else(|| v.get("versionCode").and_then(|n| n.as_i64()));
+    let name = el
+        .and_then(|e| e.get("versionName"))
+        .and_then(|n| n.as_str())
+        .or_else(|| v.get("versionName").and_then(|n| n.as_str()))
+        .map(|s| s.to_string());
+    (code, name)
+}
+
+fn sha256_file(path: &FsPath) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+async fn app_latest(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    match inspect_apk(app.as_ref()) {
+        Some(info) => Ok(Json(serde_json::json!({
+            "available": true,
+            "versionCode": info.version_code,
+            "versionName": info.version_name,
+            "sha256": info.sha256,
+            "size": info.size,
+        }))),
+        None => Ok(Json(serde_json::json!({ "available": false }))),
+    }
+}
+
+async fn app_apk(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    let info = inspect_apk(app.as_ref()).ok_or(StatusCode::NOT_FOUND)?;
+    let bytes = tokio::fs::read(&info.path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.android.package-archive")
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"grokback.apk\"",
+        )
         .body(Body::from(bytes))
         .unwrap())
 }
@@ -633,26 +872,39 @@ async fn pairing_approve(
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let token = args
+    let cfg_path = discover_config(&args);
+    let file = cfg_path
+        .as_ref()
+        .map(|p| load_file_config(p))
+        .unwrap_or_default();
+    let settings = merge_settings(args, file);
+    let token = settings
         .token
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string().replace('-', ""));
-    let agent_secret = args.agent_secret.clone().unwrap_or_default();
-    let grok = grok_home(&args);
-    let pair_ws = args.pair_ws.clone().unwrap_or_else(|| args.agent_ws.clone());
-    let pair_bridge = args.pair_bridge.clone().unwrap_or_else(|| {
-        format!("http://{}", args.bind)
-    });
-    let artifacts = artifacts_root(&args);
+    let agent_secret = settings.agent_secret.clone().unwrap_or_default();
+    let grok = grok_home(settings.grok_home.as_ref());
+    let pair_ws = settings
+        .pair_ws
+        .clone()
+        .unwrap_or_else(|| settings.agent_ws.clone());
+    let pair_bridge = settings
+        .pair_bridge
+        .clone()
+        .unwrap_or_else(|| format!("http://{}", settings.bind));
+    let artifacts = artifacts_root(settings.artifacts_root.as_ref());
     let app = Arc::new(App {
         token: token.clone(),
-        agent_ws: args.agent_ws.clone(),
+        agent_ws: settings.agent_ws.clone(),
         agent_secret,
         grok_home: grok,
-        host_name: args.host_name.clone(),
+        host_name: settings.host_name.clone(),
         pair_ws,
         pair_bridge,
         artifacts_root: artifacts.clone(),
+        apk: settings.apk.clone(),
+        apk_version_code: settings.apk_version_code,
+        apk_version_name: settings.apk_version_name.clone(),
     });
 
     let router = Router::new()
@@ -665,13 +917,28 @@ async fn main() {
         .route("/v1/artifacts/{id}", get(get_artifact))
         .route("/v1/pairing/qr", get(pairing_qr))
         .route("/v1/pairing/approve", post(pairing_approve))
+        .route("/v1/app/latest", get(app_latest))
+        .route("/v1/app/apk", get(app_apk))
         .with_state(app.clone());
 
-    let listener = tokio::net::TcpListener::bind(args.bind)
+    let listener = tokio::net::TcpListener::bind(settings.bind)
         .await
         .expect("bind");
-    eprintln!("grokback-bridge http://{}/v1/health", args.bind);
+    if let Some(p) = cfg_path {
+        eprintln!("config: {}", p.display());
+    }
+    eprintln!("grokback-bridge http://{}/v1/health", settings.bind);
     eprintln!("artifacts: {}", artifacts.display());
+    match inspect_apk(app.as_ref()) {
+        Some(info) => eprintln!(
+            "apk: {}  {} ({})  {} bytes",
+            info.path.display(),
+            info.version_name,
+            info.version_code,
+            info.size
+        ),
+        None => eprintln!("apk: (none · pass --apk to enable phone self-update)"),
+    }
     print_pairing_qr(app.as_ref());
     axum::serve(listener, router).await.expect("serve");
 }
@@ -680,6 +947,63 @@ async fn main() {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn file_config_parses_snake_keys() {
+        let c: FileConfig = toml::from_str(
+            r#"
+bind = "0.0.0.0:7429"
+host_name = "ai"
+pair_ws = "wss://example.ts.net:8443/ws"
+agent_secret = "devsecret"
+apk = "/tmp/app-debug.apk"
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.host_name.as_deref(), Some("ai"));
+        assert_eq!(c.bind.as_deref(), Some("0.0.0.0:7429"));
+        assert_eq!(c.apk.as_deref().map(|p| p.to_str().unwrap()), Some("/tmp/app-debug.apk"));
+    }
+
+    #[test]
+    fn merge_cli_overrides_file() {
+        let file = FileConfig {
+            host_name: Some("from-file".into()),
+            bind: Some("0.0.0.0:7429".into()),
+            ..FileConfig::default()
+        };
+        let args = Args {
+            config: None,
+            config_positional: None,
+            bind: None,
+            token: None,
+            agent_ws: None,
+            agent_secret: None,
+            grok_home: None,
+            host_name: Some("from-cli".into()),
+            pair_ws: None,
+            pair_bridge: None,
+            artifacts_root: None,
+            apk: None,
+            apk_version_code: None,
+            apk_version_name: None,
+        };
+        let s = merge_settings(args, file);
+        assert_eq!(s.host_name, "from-cli");
+        assert_eq!(s.bind, "0.0.0.0:7429".parse().unwrap());
+    }
+
+    #[test]
+    fn parse_gradle_metadata_reads_version() {
+        let json = r#"{
+          "elements": [
+            {"versionCode": 2, "versionName": "0.2.0", "outputFile": "app-debug.apk"}
+          ]
+        }"#;
+        let (code, name) = parse_gradle_output_metadata(json);
+        assert_eq!(code, Some(2));
+        assert_eq!(name.as_deref(), Some("0.2.0"));
+    }
 
     fn update_line(tag: &str) -> String {
         format!(

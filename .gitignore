@@ -19,6 +19,8 @@ keystore.properties
 .devenv.flake.nix
 .direnv/
 bridge/target/
+bridge/grokback-bridge.toml
+grokback-bridge.toml
 fake-acp/__pycache__/
 *.pyc
 .grok/

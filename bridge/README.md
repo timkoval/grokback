@@ -29,4 +29,4 @@ GET  /v1/app/latest              # { available, versionCode, versionName, sha256
 GET  /v1/app/apk                 # application/vnd.android.package-archive
 ```
 
-Pass `--apk path/to/app-debug.apk` (or `GROKBACK_APK`) so the phone can self-update over the same Tailscale URL.
+Set `apk` in the TOML (or `--apk` / `GROKBACK_APK`) so the phone can self-update over the same Tailscale URL. Config search order: `--config` / positional / `GROKBACK_BRIDGE_CONFIG` / `./grokback-bridge.toml` / `./bridge/grokback-bridge.toml` / `~/.grok/grokback-bridge.toml`.

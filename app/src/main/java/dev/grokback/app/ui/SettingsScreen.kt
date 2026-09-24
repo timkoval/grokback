@@ -26,6 +26,7 @@ import android.content.Context
 fun SettingsScreen(
     state: UiState,
     onAutoScroll: (Boolean) -> Unit,
+    onTts: (Boolean) -> Unit = {},
     onWorkstreamsHome: (Boolean) -> Unit = {},
     onCheckUpdate: () -> Unit,
     onInstallUpdate: (Context) -> Unit,
@@ -97,6 +98,30 @@ fun SettingsScreen(
                 )
                 Text(
                     "follow new output to the bottom. scroll up to pause; tap ↓ latest to resume.",
+                    color = FgDim,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Checkbox(
+                checked = state.ttsEnabled,
+                onCheckedChange = onTts,
+                colors = CheckboxDefaults.colors(checkedColor = Green, uncheckedColor = FgDim),
+            )
+            Column(modifier = Modifier.padding(start = 4.dp)) {
+                Text(
+                    "speak",
+                    color = Fg,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp,
+                )
+                Text(
+                    "on-device voice for done, approval, short replies. type still works.",
                     color = FgDim,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,

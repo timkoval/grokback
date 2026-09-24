@@ -89,7 +89,7 @@ fun SessionScreen(
     onClosePreview: () -> Unit,
     onSlash: (SlashCommand) -> Unit,
     onClosePalette: () -> Unit,
-    onVoice: (String) -> Unit,
+    onVoice: (String, Boolean) -> Unit,
     onLoadOlder: () -> Unit = {},
     onConsumedScroll: () -> Unit = {},
     onOpenContext: () -> Unit = {},
@@ -106,6 +106,7 @@ fun SessionScreen(
     onOpenMcp: () -> Unit = {},
     onKnowledge: () -> Unit = {},
     onJumpBriefing: (String?) -> Unit = {},
+    onListenConsumed: () -> Unit = {},
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -350,6 +351,8 @@ fun SessionScreen(
             onSend = onSend,
             onCancel = onCancel,
             onVoice = onVoice,
+            listenArmed = state.listenArmed,
+            onListenConsumed = onListenConsumed,
             onAttach = onAttach,
             onDropAttach = onDropAttach,
             pinnedMcp = state.pinnedMcp,
@@ -662,7 +665,9 @@ private fun Composer(
     onChange: (String) -> Unit,
     onSend: () -> Unit,
     onCancel: () -> Unit,
-    onVoice: (String) -> Unit,
+    onVoice: (String, Boolean) -> Unit,
+    listenArmed: Boolean = false,
+    onListenConsumed: () -> Unit = {},
     onAttach: (android.net.Uri) -> Unit = {},
     onDropAttach: (String) -> Unit = {},
     pinnedMcp: List<String> = emptyList(),
@@ -737,19 +742,25 @@ private fun Composer(
                         .orEmpty()
                     if (text.isNotBlank()) {
                         micHint = null
-                        onVoice(text)
+                        onVoice(text, true)
                     }
                 }
                 override fun onPartialResults(partialResults: Bundle?) {
                     val text = partialResults
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
-                    if (!text.isNullOrBlank()) onVoice(text)
+                    if (!text.isNullOrBlank()) onVoice(text, false)
                 }
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             },
         )
         onDispose { }
+    }
+    LaunchedEffect(listenArmed, running) {
+        if (listenArmed && !running && !listening) {
+            startListen()
+            onListenConsumed()
+        }
     }
 
     val pickFiles = rememberLauncherForActivityResult(

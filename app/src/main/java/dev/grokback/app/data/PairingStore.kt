@@ -75,6 +75,10 @@ class PairingStore(context: Context) {
         get() = prefs.getBoolean(KEY_AUTOSCROLL, true)
         set(value) { prefs.edit().putBoolean(KEY_AUTOSCROLL, value).apply() }
 
+    var ttsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_TTS, true)
+        set(value) { prefs.edit().putBoolean(KEY_TTS, value).apply() }
+
     /** `workstreams` (home chip) is default; `sessions` is the old list. */
     var homeMode: String
         get() = prefs.getString(KEY_HOME_MODE, "workstreams") ?: "workstreams"
@@ -119,6 +123,7 @@ class PairingStore(context: Context) {
         private const val KEY_CACHE = "session_cache"
         private const val KEY_HOME_MODE = "home_mode"
         private const val KEY_HOME_WS = "home_workstream_id"
+        private const val KEY_TTS = "tts_enabled"
     }
 }
 

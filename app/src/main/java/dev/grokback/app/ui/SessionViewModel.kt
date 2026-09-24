@@ -131,6 +131,8 @@ data class UiState(
     val knowledgeQuery: String = "",
     val knowledgeHits: List<KnowledgeHit> = emptyList(),
     val nextRoutineHint: String? = null,
+    val ttsEnabled: Boolean = true,
+    val listenArmed: Boolean = false,
 ) {
     val updateReady: Boolean
         get() {
@@ -176,6 +178,9 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     private val client = AcpClient()
     private val bridge = BridgeClient()
     private val appCtx = application
+    private val tts = dev.grokback.app.voice.DeviceTts(application)
+    private var voiceTouched = false
+    private var listenAfterTurn = false
 
     private val _state = MutableStateFlow(
         UiState(
@@ -191,6 +196,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             biometric = store.biometric,
             unlocked = !store.biometric,
             autoScroll = store.autoScroll,
+            ttsEnabled = store.ttsEnabled,
             homeMode = store.homeMode,
             installedVersionCode = AppUpdate.installedCode(application),
             installedVersionName = AppUpdate.installedName(application),
@@ -280,6 +286,24 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     fun onAutoScroll(v: Boolean) {
         store.autoScroll = v
         _state.update { it.copy(autoScroll = v) }
+    }
+
+    fun onTts(v: Boolean) {
+        store.ttsEnabled = v
+        _state.update { it.copy(ttsEnabled = v) }
+        if (!v) tts.stop()
+    }
+
+    fun consumedListen() = _state.update { it.copy(listenArmed = false) }
+
+    private fun speakNow(text: String, armMic: Boolean = false) {
+        if (!_state.value.ttsEnabled) {
+            if (armMic) _state.update { it.copy(listenArmed = true) }
+            return
+        }
+        tts.speak(text) {
+            if (armMic) _state.update { it.copy(listenArmed = true) }
+        }
     }
     fun openSettings() {
         _state.update { it.copy(screen = Screen.Settings, updateError = null) }
@@ -1143,6 +1167,8 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             _state.update { it.copy(composer = "", error = "offline · queued one prompt") }
             return
         }
+        listenAfterTurn = voiceTouched
+        voiceTouched = false
         dispatchPrompt(sessionId, text)
     }
 
@@ -1393,9 +1419,9 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    fun onVoiceFinal(text: String) {
+    fun onVoiceFinal(text: String, isFinal: Boolean = false) {
         val pending = _state.value.pending
-        if (pending != null) {
+        if (pending != null && isFinal) {
             when (text.trim().lowercase()) {
                 "approve", "allow" -> {
                     val allow = pending.options.firstOrNull {
@@ -1419,6 +1445,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+        if (isFinal) voiceTouched = true
         onComposer(text)
     }
 
@@ -1547,10 +1574,12 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                     _state.update {
                         it.copy(status = SessionStatus.AwaitingPermission, pending = perm)
                     }
+                    speakNow(dev.grokback.app.voice.SpeakLine.forPermission(name), armMic = true)
                 }
             }
             is AcpEvent.PromptFinished -> {
                 turnByAcp[ev.sessionId] = TurnActivity.Idle
+                val wasRoutine = pendingRoutineId != null
                 pendingRoutineId?.let { rid ->
                     pendingRoutineId = null
                     val st = _state.value
@@ -1576,6 +1605,16 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                     markActivity(TurnActivity.Idle)
                 }
                 refreshContext()
+                val last = _state.value.items.asReversed().firstOrNull { it.kind == TranscriptKind.Assistant }
+                val body = (last?.payload as? TranscriptPayload.Text)?.text.orEmpty()
+                val line = if (wasRoutine) {
+                    dev.grokback.app.voice.SpeakLine.forRoutine()
+                } else {
+                    dev.grokback.app.voice.SpeakLine.forTurn(body)
+                }
+                val arm = listenAfterTurn
+                listenAfterTurn = false
+                speakNow(line, armMic = arm)
             }
             is AcpEvent.Disconnected -> {
                 if (!isNoiseDisconnect(ev.reason)) {
@@ -2261,6 +2300,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         reconnectJob?.cancel()
         followJob?.cancel()
         KeepAliveService.stop(appCtx)
+        tts.shutdown()
         client.disconnect("cleared")
         super.onCleared()
     }

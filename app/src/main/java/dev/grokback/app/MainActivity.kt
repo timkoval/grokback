@@ -139,6 +139,7 @@ class MainActivity : FragmentActivity() {
                         Screen.Settings -> SettingsScreen(
                             state = state,
                             onAutoScroll = vm::onAutoScroll,
+                            onTts = vm::onTts,
                             onWorkstreamsHome = vm::onWorkstreamsHome,
                             onCheckUpdate = vm::checkAppUpdate,
                             onInstallUpdate = vm::installHostApk,
@@ -176,6 +177,7 @@ class MainActivity : FragmentActivity() {
                             onOpenMcp = vm::openMcpPalette,
                             onKnowledge = vm::openKnowledge,
                             onJumpBriefing = vm::jumpToBriefing,
+                            onListenConsumed = vm::consumedListen,
                         )
                     }
                 }

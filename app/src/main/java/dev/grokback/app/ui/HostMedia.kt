@@ -38,6 +38,10 @@ object HostMedia {
         "gif" -> "image/gif"
         "webp" -> "image/webp"
         "svg" -> "image/svg+xml"
+        "html", "htm" -> "text/html"
+        "md" -> "text/markdown"
+        "txt" -> "text/plain"
+        "pdf" -> "application/pdf"
         else -> "application/octet-stream"
     }
 

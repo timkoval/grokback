@@ -26,6 +26,7 @@ import android.content.Context
 fun SettingsScreen(
     state: UiState,
     onAutoScroll: (Boolean) -> Unit,
+    onWorkstreamsHome: (Boolean) -> Unit = {},
     onCheckUpdate: () -> Unit,
     onInstallUpdate: (Context) -> Unit,
     onBack: () -> Unit,
@@ -54,6 +55,30 @@ fun SettingsScreen(
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
         )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Checkbox(
+                checked = state.homeMode == "workstreams",
+                onCheckedChange = onWorkstreamsHome,
+                colors = CheckboxDefaults.colors(checkedColor = Green, uncheckedColor = FgDim),
+            )
+            Column(modifier = Modifier.padding(start = 4.dp)) {
+                Text(
+                    "workstreams home",
+                    color = Fg,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp,
+                )
+                Text(
+                    "land on the home workstream. list opens archives. default on.",
+                    color = FgDim,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                )
+            }
+        }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),

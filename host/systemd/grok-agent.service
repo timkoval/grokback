@@ -1,0 +1,21 @@
+[Unit]
+Description=Grok Build ACP server (grok agent serve)
+Documentation=file:///home/tkoval/git-local/scrollback/host/systemd/README.md
+PartOf=grokback.target
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/grokback/env
+Environment=HOME=%h
+Environment=GROK_HOME=%h/.grok
+WorkingDirectory=%h/life
+ExecStart=%h/.local/bin/grok agent serve --bind 0.0.0.0:2419
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=grokback.target

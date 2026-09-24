@@ -20,7 +20,7 @@ grok agent serve --bind 0.0.0.0:2419 --secret "$GROK_AGENT_SECRET"
 8. Type `/` and pick a palette command.
 9. Background the app; confirm the foreground notification; reopen and confirm reattach.
 10. Optional: run `grokback-bridge`, pair with bridge URL+token, confirm session list from `~/.grok/sessions`.
-11. Open Artifacts tab after the agent writes an HTML file.
+11. Open Artifacts tab: files under `~/agent-artifacts/local/artifacts/kicad/` (or plots/docs/builds) grouped by kind, preview by MIME.
 12. Optional self-update: host a newer `versionCode` APK with `grokback-bridge --apk …`, open settings, install. Pairing must survive.
 
 ## Fail if

@@ -4,7 +4,7 @@
   <img src="branding/icon-512.png" width="128" height="128" alt="Grokback icon">
 </p>
 
-**Unofficial Android remote for [Grok Build](https://docs.x.ai/build/overview).** Pair a phone with `grok agent serve` on a machine you already run, then attach to sessions, stream the transcript, send prompts (including voice), approve tools, and preview HTML artifacts.
+**Unofficial Android remote for [Grok Build](https://docs.x.ai/build/overview).** Pair a phone with `grok agent serve` on a machine you already run, then attach to sessions, stream the transcript, send prompts (including voice), approve tools, and preview **host artifacts by MIME**. Grok Build is the engineering agent; Grokback is the console. KiCad is one artifact kind, not the app.
 
 Not affiliated with xAI / SpaceXAI. The launcher mark is a Grok-inspired star, not an official logo. This is not Grok on the phone, not grok.com Build Mode, and not a replacement for the desktop TUI.
 
@@ -22,7 +22,7 @@ The host agent is the brain. The phone is an ACP client.
 - Self-update: install a newer APK from the same Tailscale bridge
 - Voice into the composer
 - Reconnect + foreground keep-alive while a turn is running
-- HTML artifact preview when the bridge can serve `~/agent-artifacts`
+- Artifact tab grouped by kind (`kicad/`, `plots/`, `docs/`, `builds/`) when the bridge can serve `~/agent-artifacts/local/artifacts`
 
 ## Architecture
 
@@ -34,7 +34,7 @@ host   grok agent serve :2419 /ws
           ▲
           │  HTTP  (optional)
 phone  ───┴── grokback-bridge :7429
-                 ~/.grok/sessions, artifacts, pairing QR, APK updates
+                 ~/.grok/sessions, artifact index, pairing QR, APK updates
 ```
 
 Transport is ACP over WebSocket, not SSH and not PTY scraping. Prefer [Tailscale Serve](https://tailscale.com/kb/1242/tailscale-serve) (tailnet-only HTTPS). Do not use Funnel (public internet).
@@ -82,6 +82,7 @@ GET  /v1/health
 GET  /v1/sessions
 POST /v1/sessions/{id}/attach
 GET  /v1/artifacts?session=<id>
+GET  /v1/artifacts/index
 GET  /v1/artifacts/{urlencoded-path}
 GET  /v1/sessions/{id}/updates?after=<byte|-1>
 GET  /v1/app/latest

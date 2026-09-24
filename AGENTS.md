@@ -4,7 +4,7 @@ Unofficial native Android ACP client for Grok Build. Read `SPEC.md` before writi
 
 ## Mission
 
-Build a **mobile TUI** remote control for Grok Build sessions on a host machine. The phone is an ACP client. The host agent (possibly a fork) is the brain.
+Build a **mobile TUI** remote control for Grok Build sessions on a host machine. The phone is an ACP client. The host agent is the brain. Artifacts are indexed by kind + MIME (`kicad/`, `plots/`, `docs/`, `builds/`) — Grokback is an engineering console, not a KiCad app.
 
 ## Hard rules
 

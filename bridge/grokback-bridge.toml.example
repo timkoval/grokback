@@ -24,8 +24,9 @@ pair_bridge = "https://<magicdns>.ts.net:8444"
 
 # Debug APK for in-app updates (sibling output-metadata.json supplies version).
 apk = "/path/to/app-debug.apk"
-# apk_version_code = 3
-# apk_version_name = "0.2.1"
+# apk_version_code = 4
+# apk_version_name = "0.3.0"
 
 # grok_home = "/home/you/.grok"
-# artifacts_root = "/home/you/agent-artifacts"
+# Default index: ~/agent-artifacts/local/artifacts  (kicad/ plots/ docs/ builds/)
+# artifacts_root = "/home/you/agent-artifacts/local/artifacts"

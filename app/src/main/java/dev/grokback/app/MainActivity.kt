@@ -1,7 +1,9 @@
 package dev.grokback.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.view.KeyEvent
 import android.os.Bundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Text
+import dev.grokback.app.ui.FgDim
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -29,10 +32,14 @@ import dev.grokback.app.ui.PairingScreen
 import dev.grokback.app.ui.ScanQrScreen
 import dev.grokback.app.ui.Screen
 import dev.grokback.app.ui.GrokbackTheme
+import dev.grokback.app.ui.ArchiveScreen
+import dev.grokback.app.ui.KnowledgeScreen
+import dev.grokback.app.ui.BotRosterScreen
 import dev.grokback.app.ui.SessionListScreen
 import dev.grokback.app.ui.SessionScreen
 import dev.grokback.app.ui.SessionViewModel
 import dev.grokback.app.ui.SettingsScreen
+import dev.grokback.app.ui.WorkstreamHomeGate
 import dev.grokback.app.ui.Bg
 
 class MainActivity : FragmentActivity() {
@@ -40,6 +47,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        intent?.getStringExtra("workstreamId")?.let { vm.focusWorkstream(it) }
         enableEdgeToEdge()
         setContent {
             GrokbackTheme {
@@ -86,7 +94,16 @@ class MainActivity : FragmentActivity() {
                             onResult = vm::applyQr,
                             onCancel = vm::cancelScan,
                         )
-                        Screen.Home -> SessionListScreen(
+                        Screen.Home -> if (state.homeMode == "workstreams" && !state.creating) {
+                            WorkstreamHomeGate(
+                                connecting = state.connecting,
+                                error = state.error,
+                                onRetry = vm::openHomeWorkstream,
+                                onPairing = vm::disconnect,
+                                onSettings = vm::openSettings,
+                                onArchives = vm::openArchives,
+                            )
+                        } else SessionListScreen(
                             state = state,
                             onQuery = vm::onQuery,
                             onFilter = vm::onFilter,
@@ -99,9 +116,30 @@ class MainActivity : FragmentActivity() {
                             onPairing = vm::disconnect,
                             onSettings = vm::openSettings,
                         )
+                        Screen.Bots -> BotRosterScreen(
+                            state = state,
+                            onOpen = { vm.focusWorkstream(it.id) },
+                            onRefresh = vm::refreshBots,
+                            onBack = vm::closeBots,
+                        )
+                        Screen.Archives -> ArchiveScreen(
+                            state = state,
+                            onQuery = vm::onArchiveQuery,
+                            onRefresh = vm::refreshArchives,
+                            onOpen = vm::openArchive,
+                            onBack = vm::closeArchives,
+                        )
+                        Screen.Knowledge -> KnowledgeScreen(
+                            state = state,
+                            onQuery = vm::onKnowledgeQuery,
+                            onRefresh = vm::refreshKnowledge,
+                            onOpen = vm::pinKnowledge,
+                            onBack = vm::closeKnowledge,
+                        )
                         Screen.Settings -> SettingsScreen(
                             state = state,
                             onAutoScroll = vm::onAutoScroll,
+                            onWorkstreamsHome = vm::onWorkstreamsHome,
                             onCheckUpdate = vm::checkAppUpdate,
                             onInstallUpdate = vm::installHostApk,
                             onBack = vm::closeSettings,
@@ -126,10 +164,64 @@ class MainActivity : FragmentActivity() {
                             onConsumedScroll = vm::consumedScrollAnchor,
                             onOpenContext = vm::openContextSheet,
                             onCloseContext = vm::closeContextSheet,
+                            onFocusWorkstream = vm::focusWorkstream,
+                            onParallel = vm::startParallel,
+                            onBot = vm::beginBotDraft,
+                            onRoster = vm::openBots,
+                            onSettings = vm::openSettings,
+                            onAttach = vm::queueAttachment,
+                            onDropAttach = vm::dropAttachment,
+                            onPinMcp = vm::pinMcp,
+                            onDropMcp = vm::dropMcp,
+                            onOpenMcp = vm::openMcpPalette,
+                            onKnowledge = vm::openKnowledge,
+                            onJumpBriefing = vm::jumpToBriefing,
                         )
                     }
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra("workstreamId")?.let { vm.focusWorkstream(it) }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val s = vm.state.value
+        if (s.screen != Screen.Session) return super.onKeyDown(keyCode, event)
+        if (event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_C) {
+            vm.cancelTurn()
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            vm.closePalette()
+            vm.closeContextSheet()
+            return true
+        }
+        if (s.composer.isNotEmpty() || s.paletteOpen) {
+            return super.onKeyDown(keyCode, event)
+        }
+        when (keyCode) {
+            KeyEvent.KEYCODE_1,
+            KeyEvent.KEYCODE_2,
+            KeyEvent.KEYCODE_3,
+            KeyEvent.KEYCODE_4,
+            -> {
+                vm.focusWorkstreamAt(keyCode - KeyEvent.KEYCODE_1)
+                return true
+            }
+            KeyEvent.KEYCODE_LEFT_BRACKET -> {
+                vm.cycleWorkstream(-1)
+                return true
+            }
+            KeyEvent.KEYCODE_RIGHT_BRACKET -> {
+                vm.cycleWorkstream(1)
+                return true
+            }
+            else -> return super.onKeyDown(keyCode, event)
         }
     }
 

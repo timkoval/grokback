@@ -94,6 +94,7 @@ fun hiddenUserEcho(text: String): Boolean {
     val t = text.trimStart()
     return t.startsWith("<system-reminder>") ||
         t.startsWith("<system_reminder>") ||
+        t.startsWith("<grokback-knowledge>") ||
         t.startsWith("<monitor-event") ||
         t.trim() == "---"
 }
@@ -113,6 +114,8 @@ data class Artifact(
     val path: String,
     val mime: String,
     val title: String,
+    val kind: String = "other",
+    val relative: String = "",
     val html: String? = null,
 )
 
@@ -134,3 +137,75 @@ enum class Filter {
     Active,
     Recent,
 }
+
+enum class WorkstreamKind {
+    Home,
+    Parallel,
+    Resumed,
+    Bot,
+}
+
+data class RoutineRef(
+    val id: String,
+    val workstreamId: String,
+    val name: String,
+    val prompt: String,
+    val interval: String,
+    val nextFireAt: String,
+    val active: Boolean,
+    val pendingClaim: Boolean,
+    val running: Boolean,
+    val lastStatus: String?,
+    val lastExcerpt: String?,
+)
+
+data class KnowledgeHit(
+    val path: String,
+    val title: String,
+    val snippet: String,
+    val score: Double = 0.0,
+)
+
+data class ArchiveHit(
+    val sessionId: String,
+    val cwd: String,
+    val summary: String,
+    val updatedAt: String,
+    val workstreamId: String? = null,
+)
+
+data class McpRef(
+    val name: String,
+    val enabled: Boolean,
+    val command: String? = null,
+    val url: String? = null,
+)
+
+data class PromptAttachment(
+    val id: String,
+    val name: String,
+    val mime: String,
+    val bytes: ByteArray? = null,
+    val hostPath: String? = null,
+) {
+    val isImage: Boolean
+        get() = mime.startsWith("image/") && mime != "image/svg+xml"
+}
+
+data class WorkstreamRef(
+    val id: String,
+    val name: String,
+    val kind: WorkstreamKind,
+    val cwd: String,
+    val acpSessionId: String?,
+    val status: SessionStatus,
+    val topicLabel: String?,
+    val pendingPerm: Boolean,
+    val pendingSummary: String?,
+    val model: String?,
+    val parentId: String?,
+    val live: Boolean = true,
+    val description: String? = null,
+    val agentProfile: String? = null,
+    val topicId: String? = null,
+)

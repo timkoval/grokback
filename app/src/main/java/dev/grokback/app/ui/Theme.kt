@@ -11,6 +11,8 @@ import androidx.compose.ui.unit.sp
 
 /** GrokNight — same RGB as `xai-grok-pager-render` `Theme::groknight()`. */
 val Bg = Color(0xFF141414)
+/** SPEC §6 chrome / status bar (not the transcript). */
+val ChromeBg = Color(0xFF0B0D10)
 val BgRaised = Color(0xFF1C1C1C)
 val Fg = Color(0xFFE1E1E1)
 val FgDim = Color(0xFF6C6C6C)

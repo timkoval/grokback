@@ -75,6 +75,17 @@ class PairingStore(context: Context) {
         get() = prefs.getBoolean(KEY_AUTOSCROLL, true)
         set(value) { prefs.edit().putBoolean(KEY_AUTOSCROLL, value).apply() }
 
+    /** `workstreams` (home chip) is default; `sessions` is the old list. */
+    var homeMode: String
+        get() = prefs.getString(KEY_HOME_MODE, "workstreams") ?: "workstreams"
+        set(value) { prefs.edit().putString(KEY_HOME_MODE, value).apply() }
+
+    var homeWorkstreamId: String
+        get() = prefs.getString(KEY_HOME_WS, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_HOME_WS, value).apply() }
+
+    val workstreamsHome: Boolean get() = homeMode == "workstreams"
+
     fun loadCache(): List<CachedSession> {
         val raw = prefs.getString(KEY_CACHE, "[]") ?: "[]"
         return runCatching { json.decodeFromString<List<CachedSession>>(raw) }.getOrDefault(emptyList())
@@ -106,6 +117,8 @@ class PairingStore(context: Context) {
         private const val KEY_QUEUE = "queued_prompt"
         private const val KEY_AUTOSCROLL = "auto_scroll"
         private const val KEY_CACHE = "session_cache"
+        private const val KEY_HOME_MODE = "home_mode"
+        private const val KEY_HOME_WS = "home_workstream_id"
     }
 }
 

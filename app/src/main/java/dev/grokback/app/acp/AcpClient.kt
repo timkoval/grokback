@@ -137,14 +137,21 @@ class AcpClient {
         return request("initialize", params).asObject()
     }
 
-    suspend fun newSession(cwd: String, yoloMode: Boolean = false): NewSessionResult {
+    suspend fun newSession(
+        cwd: String,
+        yoloMode: Boolean = false,
+        agentProfile: String? = null,
+    ): NewSessionResult {
         val params = buildJsonObject {
             put("cwd", cwd)
             put("mcpServers", JsonArray(emptyList()))
-            if (yoloMode) {
+            if (yoloMode || !agentProfile.isNullOrBlank()) {
                 put(
                     "_meta",
-                    buildJsonObject { put("yoloMode", true) },
+                    buildJsonObject {
+                        if (yoloMode) put("yoloMode", true)
+                        if (!agentProfile.isNullOrBlank()) put("agentProfile", agentProfile)
+                    },
                 )
             }
         }
@@ -180,18 +187,25 @@ class AcpClient {
         ).asObject()
     }
 
-    suspend fun prompt(sessionId: String, text: String): JsonObject {
+    suspend fun prompt(
+        sessionId: String,
+        text: String,
+        extraBlocks: List<JsonObject> = emptyList(),
+    ): JsonObject {
         val params = buildJsonObject {
             put("sessionId", sessionId)
             put(
                 "prompt",
                 buildJsonArray {
-                    add(
-                        buildJsonObject {
-                            put("type", "text")
-                            put("text", text)
-                        },
-                    )
+                    extraBlocks.forEach { add(it) }
+                    if (text.isNotEmpty()) {
+                        add(
+                            buildJsonObject {
+                                put("type", "text")
+                                put("text", text)
+                            },
+                        )
+                    }
                 },
             )
         }

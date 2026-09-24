@@ -13,6 +13,8 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,6 +62,7 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
 import dev.grokback.app.data.Artifact
+import dev.grokback.app.data.ArtifactIndex
 import dev.grokback.app.data.PermissionChoice
 import dev.grokback.app.data.SessionTab
 import dev.grokback.app.data.SlashCommand
@@ -91,6 +94,18 @@ fun SessionScreen(
     onConsumedScroll: () -> Unit = {},
     onOpenContext: () -> Unit = {},
     onCloseContext: () -> Unit = {},
+    onFocusWorkstream: (String) -> Unit = {},
+    onParallel: () -> Unit = {},
+    onBot: () -> Unit = {},
+    onRoster: () -> Unit = {},
+    onSettings: () -> Unit = {},
+    onAttach: (android.net.Uri) -> Unit = {},
+    onDropAttach: (String) -> Unit = {},
+    onPinMcp: (String) -> Unit = {},
+    onDropMcp: (String) -> Unit = {},
+    onOpenMcp: () -> Unit = {},
+    onKnowledge: () -> Unit = {},
+    onJumpBriefing: (String?) -> Unit = {},
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -123,6 +138,15 @@ fun SessionScreen(
             listState.scrollToItem(0)
         }
     }
+    LaunchedEffect(state.scrollAnchorId, rows) {
+        val id = state.scrollAnchorId ?: return@LaunchedEffect
+        val i = rows.indexOfFirst { it.id == id }
+        if (i >= 0) {
+            followLatest = i == 0
+            listState.scrollToItem(i)
+        }
+        onConsumedScroll()
+    }
     LaunchedEffect(listState) {
         snapshotFlow {
             val info = listState.layoutInfo
@@ -145,7 +169,59 @@ fun SessionScreen(
             .fillMaxSize()
             .background(Bg),
     ) {
-        StatusBar(state, onBack, onFont, onSlash, onOpenContext)
+        val briefing = briefingOf(
+            status = state.status,
+            activity = state.activity,
+            activityTool = state.activityTool,
+            pendingTool = state.pending?.toolName,
+            pendingSummary = state.pending?.summary,
+            items = state.items,
+            compactHint = state.compactHint,
+            nextRoutineHint = state.nextRoutineHint,
+            topic = state.topicLine,
+        )
+        StatusBar(state, briefing.verb, onBack, onFont, onSlash, onOpenContext, onSettings)
+        if (state.updateReady) {
+            Text(
+                "update  ${state.hostApp?.versionName}  ·  settings",
+                color = Green,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onSettings)
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+        }
+        BriefingStrip(briefing, onJump = onJumpBriefing)
+        if (state.homeMode == "workstreams") {
+            WorkstreamChipRow(
+                streams = state.workstreams.ifEmpty {
+                    listOfNotNull(
+                        state.focusedWorkstreamId?.let { id ->
+                            dev.grokback.app.data.WorkstreamRef(
+                                id = id,
+                                name = id,
+                                kind = dev.grokback.app.data.WorkstreamKind.Home,
+                                cwd = state.cwd,
+                                acpSessionId = state.sessionId,
+                                status = state.status,
+                                topicLabel = null,
+                                pendingPerm = state.pending != null,
+                                pendingSummary = null,
+                                model = state.model,
+                                parentId = null,
+                            )
+                        },
+                    )
+                },
+                focusedId = state.focusedWorkstreamId,
+                onFocus = onFocusWorkstream,
+                onParallel = onParallel,
+                onBot = onBot,
+                onRoster = onRoster,
+            )
+        }
         TabBar(state.tab, onTab)
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (state.tab) {
@@ -210,6 +286,14 @@ fun SessionScreen(
             if (state.paletteOpen) {
                 Palette(state.commands, onSlash, onClosePalette)
             }
+            if (state.mcpPaletteOpen) {
+                McpPalette(
+                    servers = state.mcpServers,
+                    filter = state.composer.substringAfterLast('@', ""),
+                    onPin = onPinMcp,
+                    onClose = onClosePalette,
+                )
+            }
             if (state.tab == SessionTab.Transcript && state.autoScroll && !followLatest) {
                 Text(
                     "↓  latest",
@@ -261,10 +345,16 @@ fun SessionScreen(
             value = state.composer,
             running = state.status == SessionStatus.Running,
             awaiting = state.status == SessionStatus.AwaitingPermission,
+            attachments = state.attachments,
             onChange = onComposer,
             onSend = onSend,
             onCancel = onCancel,
             onVoice = onVoice,
+            onAttach = onAttach,
+            onDropAttach = onDropAttach,
+            pinnedMcp = state.pinnedMcp,
+            onDropMcp = onDropMcp,
+            onOpenMcp = onOpenMcp,
         )
     }
 }
@@ -272,10 +362,12 @@ fun SessionScreen(
 @Composable
 private fun StatusBar(
     state: UiState,
+    verb: String,
     onDisconnect: () -> Unit,
     onFont: (Int) -> Unit,
     onSlash: (SlashCommand) -> Unit,
     onOpenContext: () -> Unit,
+    onSettings: () -> Unit = {},
 ) {
     val spin = when {
         state.replaying -> "…"
@@ -295,18 +387,15 @@ private fun StatusBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(BgRaised)
+            .background(ChromeBg)
             .border(1.dp, Line)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
+        val ctx = state.contextPct?.let { "${it.toInt()}%" } ?: ""
         Text(
-            "$spin  ${state.hostName}  $cwdBase  ${state.sessionId?.take(8) ?: "—"}  ${state.model ?: ""}  ${when {
-                state.replaying -> "replaying history"
-                state.loadingOlder -> "loading older"
-                else -> state.status.name.lowercase()
-            }}",
+            "$spin  ${state.hostName}  $cwdBase  $verb  $ctx",
             color = color,
             fontFamily = FontFamily.Monospace,
             fontSize = 12.sp,
@@ -321,6 +410,7 @@ private fun StatusBar(
         )
         TextButton(onClick = { onFont(-1) }) { Text("-", color = FgDim, fontFamily = FontFamily.Monospace) }
         TextButton(onClick = { onFont(1) }) { Text("+", color = FgDim, fontFamily = FontFamily.Monospace) }
+        TextButton(onClick = onSettings) { Text("set", color = FgDim, fontFamily = FontFamily.Monospace) }
         TextButton(onClick = onDisconnect) { Text("list", color = FgDim, fontFamily = FontFamily.Monospace) }
     }
 }
@@ -568,10 +658,16 @@ private fun Composer(
     value: String,
     running: Boolean,
     awaiting: Boolean,
+    attachments: List<dev.grokback.app.data.PromptAttachment> = emptyList(),
     onChange: (String) -> Unit,
     onSend: () -> Unit,
     onCancel: () -> Unit,
     onVoice: (String) -> Unit,
+    onAttach: (android.net.Uri) -> Unit = {},
+    onDropAttach: (String) -> Unit = {},
+    pinnedMcp: List<String> = emptyList(),
+    onDropMcp: (String) -> Unit = {},
+    onOpenMcp: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var listening by remember { mutableStateOf(false) }
@@ -656,11 +752,44 @@ private fun Composer(
         onDispose { }
     }
 
+    val pickFiles = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetMultipleContents(),
+    ) { uris -> uris.forEach(onAttach) }
+    Column(modifier = Modifier.fillMaxWidth().background(BgRaised).border(1.dp, Line)) {
+        if (attachments.isNotEmpty() || pinnedMcp.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                pinnedMcp.forEach { name ->
+                    Text(
+                        "× @$name",
+                        color = Green,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clickable { onDropMcp(name) }
+                            .padding(4.dp),
+                    )
+                }
+                attachments.forEach { a ->
+                    Text(
+                        "× ${a.name}",
+                        color = Amber,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clickable { onDropAttach(a.id) }
+                            .padding(4.dp),
+                    )
+                }
+            }
+        }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(BgRaised)
-            .border(1.dp, Line)
             .padding(8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -673,7 +802,7 @@ private fun Composer(
         ) {
             if (value.isEmpty()) {
                 Text(
-                    micHint ?: "❯  type  ·  / palette  ·  mic",
+                    micHint ?: "❯  type  ·  /  ·  @  ·  att  ·  mic",
                     color = if (micHint != null) Amber else FgDim,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 13.sp,
@@ -687,6 +816,18 @@ private fun Composer(
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = 6,
             )
+        }
+        TextButton(
+            onClick = onOpenMcp,
+            enabled = !running,
+        ) {
+            Text("@", color = if (pinnedMcp.isNotEmpty()) Green else FgDim, fontFamily = FontFamily.Monospace)
+        }
+        TextButton(
+            onClick = { pickFiles.launch("*/*") },
+            enabled = !running,
+        ) {
+            Text("att", color = if (attachments.isNotEmpty()) Green else FgDim, fontFamily = FontFamily.Monospace)
         }
         TextButton(
             onClick = {
@@ -713,10 +854,11 @@ private fun Composer(
                 Text("stop", color = Red, fontFamily = FontFamily.Monospace)
             }
         } else {
-            TextButton(onClick = onSend, enabled = value.isNotBlank()) {
+            TextButton(onClick = onSend, enabled = value.isNotBlank() || attachments.isNotEmpty()) {
                 Text("send", color = Green, fontFamily = FontFamily.Monospace)
             }
         }
+    }
     }
 }
 
@@ -776,18 +918,18 @@ private fun ArtifactPane(
         if (state.artifacts.isEmpty()) {
             item {
                 Text(
-                    "no artifacts yet · html/png/jpg under ~/agent-artifacts",
+                    "no artifacts yet · drop files in ~/agent-artifacts/local/artifacts/{kicad,plots,docs,builds}/",
                     color = FgDim,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                 )
             }
         }
-        grouped.forEach { (ext, files) ->
-            val open = ext !in collapsed
-            item(key = "ext-$ext") {
+        grouped.forEach { (kind, files) ->
+            val open = kind !in collapsed
+            item(key = "kind-$kind") {
                 Text(
-                    "${if (open) "▾" else "▸"}  .$ext  ${files.size}",
+                    "${if (open) "▾" else "▸"}  $kind/  ${files.size}",
                     color = if (open) Green else FgDim,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
@@ -796,7 +938,7 @@ private fun ArtifactPane(
                         .background(BgRaised)
                         .border(1.dp, Line)
                         .clickable {
-                            collapsed = if (open) collapsed + ext else collapsed - ext
+                            collapsed = if (open) collapsed + kind else collapsed - kind
                         }
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                 )
@@ -804,7 +946,7 @@ private fun ArtifactPane(
             if (open) {
                 items(files, key = { it.path }) { a ->
                     Text(
-                        a.title + "\n  " + a.path,
+                        a.title + "\n  " + a.relative.ifBlank { a.path },
                         color = Fg,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 13.sp,
@@ -820,27 +962,8 @@ private fun ArtifactPane(
     }
 }
 
-private val ArtifactExtOrder = listOf(
-    "html", "htm", "svg", "png", "jpg", "jpeg", "gif", "webp",
-)
-
-private fun artifactExt(path: String): String {
-    val name = path.substringAfterLast('/')
-    val ext = name.substringAfterLast('.', "").lowercase()
-    return ext.ifBlank { "other" }
-}
-
-private fun groupArtifacts(artifacts: List<Artifact>): List<Pair<String, List<Artifact>>> {
-    val groups = artifacts.groupBy { artifactExt(it.path) }
-    return groups.entries
-        .sortedWith(
-            compareBy(
-                { ArtifactExtOrder.indexOf(it.key).let { i -> if (i < 0) Int.MAX_VALUE else i } },
-                { it.key },
-            ),
-        )
-        .map { it.key to it.value.sortedBy { a -> a.title.lowercase() } }
-}
+private fun groupArtifacts(artifacts: List<Artifact>): List<Pair<String, List<Artifact>>> =
+    ArtifactIndex.group(artifacts)
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -905,6 +1028,50 @@ private fun Palette(
         }
         if (commands.isEmpty()) {
             Text("no advertised commands yet", color = FgDim, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun McpPalette(
+    servers: List<dev.grokback.app.data.McpRef>,
+    filter: String,
+    onPin: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    val q = filter.trim().lowercase()
+    val rows = servers.filter { q.isEmpty() || it.name.lowercase().startsWith(q) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(BgRaised)
+            .border(1.dp, Green)
+            .padding(8.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("mcp", color = Green, fontFamily = FontFamily.Monospace)
+            TextButton(onClick = onClose) { Text("esc", color = FgDim, fontFamily = FontFamily.Monospace) }
+        }
+        rows.forEach { m ->
+            val mark = if (m.enabled) "●" else "○"
+            Text(
+                "$mark  @${m.name}" + if (m.enabled) "" else "  (disabled on host)",
+                color = if (m.enabled) Fg else FgDim,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onPin(m.name) }
+                    .padding(vertical = 6.dp),
+            )
+        }
+        if (rows.isEmpty()) {
+            Text(
+                "no MCP servers in ~/.grok/config.toml",
+                color = FgDim,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+            )
         }
     }
 }

@@ -18,6 +18,23 @@ object ArtifactIndex {
         return "other"
     }
 
+    fun downloadName(path: String, title: String = ""): String {
+        val fromPath = path
+            .substringBefore('?')
+            .replace('\\', '/')
+            .substringAfterLast('/')
+        val raw = fromPath.ifBlank { title.substringAfterLast('/') }.ifBlank { "artifact" }
+        val cleaned = buildString(raw.length) {
+            for (c in raw) {
+                when {
+                    c.isLetterOrDigit() || c in "._-+" -> append(c)
+                    else -> append('_')
+                }
+            }
+        }.trim('_', '.')
+        return cleaned.ifBlank { "artifact" }.take(120)
+    }
+
     fun group(artifacts: List<Artifact>): List<Pair<String, List<Artifact>>> {
         val groups = artifacts.groupBy { it.kind.ifBlank { kindOf(it.path) } }
         return groups.entries

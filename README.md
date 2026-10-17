@@ -8,7 +8,7 @@
 
 Not affiliated with xAI / SpaceXAI. The launcher mark is a Grok-inspired star, not an official logo. This is not Grok on the phone, not grok.com Build Mode, and not a replacement for the desktop TUI.
 
-The host agent is the brain. The phone is an ACP client.
+The host agent is the brain. The phone is an ACP client. A desktop TUI (`tui/`, binary `grokback`) speaks the same two transports.
 
 ## What you get
 
@@ -22,7 +22,7 @@ The host agent is the brain. The phone is an ACP client.
 - Self-update: install a newer APK from the same Tailscale bridge
 - Voice into the composer
 - Reconnect + foreground keep-alive while a turn is running
-- Artifact tab grouped by kind (`kicad/`, `plots/`, `docs/`, `builds/`) when the bridge can serve `~/agent-artifacts/local/artifacts`
+- **art** in the session status bar (next to **set** / **list**) opens the host artifact index, grouped by kind (`kicad/`, `plots/`, `docs/`, `builds/`). **save** writes to `Downloads/Grokback`; **share** opens the system sheet. Tap **art** again to return to the transcript.
 
 ## Architecture
 

@@ -47,6 +47,10 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Do not set SplashScreen.OnExitAnimationListener. On MIUI that
+        // callback often never runs, and setting it disables the default
+        // dismiss path — the starting window stays forever (black screen,
+        // firstWindowDrawn=false, only "Splash Screen" in dumpsys).
         intent?.getStringExtra("workstreamId")?.let { vm.focusWorkstream(it) }
         enableEdgeToEdge()
         setContent {
@@ -140,6 +144,12 @@ class MainActivity : FragmentActivity() {
                             state = state,
                             onAutoScroll = vm::onAutoScroll,
                             onTts = vm::onTts,
+                            onTtsRate = vm::onTtsRate,
+                            onTtsVoice = vm::onTtsVoice,
+                            onTtsPreview = vm::previewTts,
+                            onHostStt = vm::onHostStt,
+                            onHostPiper = vm::onHostPiper,
+                            onListenAfterSpeak = vm::onListenAfterSpeak,
                             onWorkstreamsHome = vm::onWorkstreamsHome,
                             onCheckUpdate = vm::checkAppUpdate,
                             onInstallUpdate = vm::installHostApk,
@@ -157,6 +167,9 @@ class MainActivity : FragmentActivity() {
                             onFont = vm::onFont,
                             onTab = vm::onTab,
                             onArtifact = vm::openArtifact,
+                            onSaveArtifact = vm::saveArtifact,
+                            onShareArtifact = vm::shareArtifact,
+                            onOpenSavedArtifact = vm::openSavedArtifact,
                             onClosePreview = vm::closePreview,
                             onSlash = vm::runSlash,
                             onClosePalette = vm::closePalette,
@@ -178,6 +191,11 @@ class MainActivity : FragmentActivity() {
                             onKnowledge = vm::openKnowledge,
                             onJumpBriefing = vm::jumpToBriefing,
                             onListenConsumed = vm::consumedListen,
+                            onSpeakItem = vm::speakItem,
+                            onHostAudio = vm::onHostAudio,
+                            onDecidePlan = vm::decidePlan,
+                            onAnswerQuestion = vm::answerQuestion,
+                            onCancelQuestion = vm::cancelQuestion,
                         )
                     }
                 }

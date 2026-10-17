@@ -19,8 +19,8 @@ use uuid::Uuid;
 
 const HOME_ID: &str = "home";
 const HEARTBEAT_STALE_SECS: i64 = 20;
-const DEFAULT_CAP: u32 = 4;
-const DESKTOP_CAP: u32 = 8;
+const DEFAULT_CAP: u32 = 8;
+const DESKTOP_CAP: u32 = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1491,19 +1491,25 @@ mod tests {
     }
 
     #[test]
-    fn cap_four_live() {
+    fn cap_eight_live_fills_phone_limit() {
         let home = tmp_home();
         let cat = cat_at(&home);
         insert_record(&cat, &new_record(HOME_ID, HOME_ID, HOME_ID, "/tmp/p", None)).unwrap();
-        for i in 0..3 {
+        for i in 0..(DEFAULT_CAP - 1) {
             insert_record(
                 &cat,
-                &new_record(&format!("w_{i}"), &format!("p{}", i + 2), "parallel", "/tmp/p", Some(HOME_ID.into())),
+                &new_record(
+                    &format!("w_{i}"),
+                    &format!("p{}", i + 2),
+                    "parallel",
+                    "/tmp/p",
+                    Some(HOME_ID.into()),
+                ),
             )
             .unwrap();
         }
         let recs = load_all(&cat);
-        assert_eq!(live_count(&recs), 4);
+        assert_eq!(live_count(&recs), DEFAULT_CAP);
         let _ = fs::remove_dir_all(&home);
     }
 

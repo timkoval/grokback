@@ -1,6 +1,8 @@
 package dev.grokback.app.acp
 
 import dev.grokback.app.data.ArchiveHit
+import dev.grokback.app.data.PlanParse
+import dev.grokback.app.data.PlanSnapshot
 import dev.grokback.app.data.SessionRef
 import dev.grokback.app.data.SessionStatus
 import dev.grokback.app.update.HostAppRelease
@@ -58,9 +60,81 @@ class BridgeClient(
             }
         }
 
-    suspend fun health(base: String): Boolean = withContext(Dispatchers.IO) {
+    data class Health(
+        val ok: Boolean,
+        val whisper: Boolean = false,
+        val whisperModel: String = "",
+        val piper: Boolean = false,
+        val piperVoice: String = "",
+    )
+
+    suspend fun health(base: String): Boolean = healthInfo(base).ok
+
+    suspend fun healthInfo(base: String): Health = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(join(base, "/v1/health")).get().build()
-        runCatching { http.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+        runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use Health(false)
+                val o = json.parseToJsonElement(resp.body?.string().orEmpty()) as? JsonObject
+                    ?: return@use Health(true)
+                Health(
+                    ok = o["ok"]?.jsonPrimitive?.booleanOrNull ?: true,
+                    whisper = o["whisper"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    whisperModel = o.str("whisperModel").orEmpty(),
+                    piper = o["piper"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    piperVoice = o.str("piperVoice").orEmpty(),
+                )
+            }
+        }.getOrDefault(Health(false))
+    }
+
+    suspend fun transcribe(
+        base: String,
+        token: String,
+        wav: ByteArray,
+        lang: String = "auto",
+    ): String? = withContext(Dispatchers.IO) {
+        val url = join(base, "/v1/speech/transcribe").toHttpUrl().newBuilder()
+            .addQueryParameter("lang", lang.ifBlank { "auto" })
+            .build()
+        val body = wav.toRequestBody("audio/wav".toMediaType())
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .post(body)
+            .build()
+        val client = http.newBuilder().callTimeout(120, TimeUnit.SECONDS).build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val o = json.parseToJsonElement(resp.body?.string().orEmpty()) as? JsonObject
+                ?: return@use null
+            o.str("text")?.trim()?.ifBlank { null }
+        }
+    }
+
+    suspend fun speak(
+        base: String,
+        token: String,
+        text: String,
+        lang: String = "en",
+        lengthScale: Float = 1.0f,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val url = join(base, "/v1/speech/speak").toHttpUrl().newBuilder()
+            .addQueryParameter("lang", lang.ifBlank { "en" })
+            .addQueryParameter("length_scale", lengthScale.toString())
+            .build()
+        val body = text.toRequestBody("text/plain; charset=utf-8".toMediaType())
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .post(body)
+            .build()
+        val client = http.newBuilder().callTimeout(60, TimeUnit.SECONDS).build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val bytes = resp.body?.bytes() ?: return@use null
+            if (bytes.size < 44) null else bytes
+        }
     }
 
     suspend fun sessions(base: String, token: String): List<SessionRef> = withContext(Dispatchers.IO) {
@@ -107,6 +181,21 @@ class BridgeClient(
         }
     }
 
+    suspend fun sessionPlan(base: String, token: String, id: String): PlanSnapshot? =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url(join(base, "/v1/sessions/$id/plan"))
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val o = json.parseToJsonElement(resp.body?.string().orEmpty()) as? JsonObject
+                    ?: return@use null
+                PlanParse.fromBridge(o)
+            }
+        }
+
     data class TailBatch(val start: Long, val after: Long, val events: List<JsonObject>)
 
     suspend fun tailUpdates(
@@ -142,19 +231,10 @@ class BridgeClient(
         base: String,
         token: String,
         sessionId: String,
-        project: String? = null,
     ): List<JsonObject> =
         withContext(Dispatchers.IO) {
-            val q = buildString {
-                append("session=$sessionId")
-                val p = project?.trim().orEmpty()
-                if (p.isNotEmpty()) {
-                    append("&project=")
-                    append(java.net.URLEncoder.encode(p, "UTF-8"))
-                }
-            }
             val req = Request.Builder()
-                .url(join(base, "/v1/artifacts?$q"))
+                .url(join(base, "/v1/artifacts?session=$sessionId"))
                 .header("Authorization", "Bearer $token")
                 .get()
                 .build()

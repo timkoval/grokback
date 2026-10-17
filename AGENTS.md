@@ -15,7 +15,7 @@ Build a **mobile TUI** remote control for Grok Build sessions on a host machine.
 - Do not crash on unknown ACP fields or update variants.
 - Do not log pairing secrets or `GROK_AGENT_SECRET`.
 - Prefer Kotlin + Jetpack Compose for `app/`.
-- Prefer Rust for `bridge/`.
+- Prefer Rust for `bridge/` and `tui/` (binary `grokback`). Do not fold the TUI into `grokback-bridge` or `grok-agent.service`.
 - Implement `SPEC.md` phases in order. Finish Phase 1 before visual polish beyond a working transcript.
 
 ## Architecture reminder

@@ -13,8 +13,11 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -55,15 +59,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
 import dev.grokback.app.data.Artifact
 import dev.grokback.app.data.ArtifactIndex
 import dev.grokback.app.data.PermissionChoice
+import dev.grokback.app.data.PlanParse
 import dev.grokback.app.data.SessionTab
 import dev.grokback.app.data.SlashCommand
 import dev.grokback.app.data.SessionStatus
@@ -86,6 +93,9 @@ fun SessionScreen(
     onFont: (Int) -> Unit,
     onTab: (SessionTab) -> Unit,
     onArtifact: (Artifact) -> Unit,
+    onSaveArtifact: (Artifact) -> Unit = {},
+    onShareArtifact: (Artifact) -> Unit = {},
+    onOpenSavedArtifact: () -> Unit = {},
     onClosePreview: () -> Unit,
     onSlash: (SlashCommand) -> Unit,
     onClosePalette: () -> Unit,
@@ -107,12 +117,16 @@ fun SessionScreen(
     onKnowledge: () -> Unit = {},
     onJumpBriefing: (String?) -> Unit = {},
     onListenConsumed: () -> Unit = {},
+    onSpeakItem: (String, String) -> Unit = { _, _ -> },
+    onHostAudio: (ByteArray) -> Unit = {},
+    onDecidePlan: (String) -> Unit = {},
+    onAnswerQuestion: (String) -> Unit = {},
+    onCancelQuestion: () -> Unit = {},
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    var canLoadOlder by remember { mutableStateOf(false) }
     var followLatest by remember { mutableStateOf(true) }
-    canLoadOlder = state.hasOlder && !state.loadingOlder
+    val canLoadOlder = state.hasOlder && !state.loadingOlder
     val rows = remember(state.items) {
         state.items.filter { it.visibleInGrokback() }.asReversed()
     }
@@ -181,7 +195,7 @@ fun SessionScreen(
             nextRoutineHint = state.nextRoutineHint,
             topic = state.topicLine,
         )
-        StatusBar(state, briefing.verb, onBack, onFont, onSlash, onOpenContext, onSettings)
+        StatusBar(state, briefing.verb, onBack, onFont, onSlash, onOpenContext, onSettings, onTab)
         if (state.updateReady) {
             Text(
                 "update  ${state.hostApp?.versionName}  ·  settings",
@@ -223,7 +237,9 @@ fun SessionScreen(
                 onRoster = onRoster,
             )
         }
-        TabBar(state.tab, onTab)
+        if (state.tab != SessionTab.Artifacts) {
+            TabBar(state.tab, onTab)
+        }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (state.tab) {
                 SessionTab.Transcript -> Column(Modifier.fillMaxSize()) {
@@ -264,18 +280,21 @@ fun SessionScreen(
                                 state.bridgeUrl,
                                 state.bridgeToken,
                                 onToggleTool,
+                                speaking = state.speakingItemId == item.id,
+                                onSpeak = onSpeakItem,
                             )
                         }
                     }
                 }
-                SessionTab.Artifacts -> ArtifactPane(state, onArtifact, onClosePreview)
-                SessionTab.Plan -> Text(
-                    state.planText.ifBlank { "# no plan update yet" },
-                    color = Fg,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = state.fontSp.sp,
-                    modifier = Modifier.padding(12.dp),
+                SessionTab.Artifacts -> ArtifactPane(
+                    state,
+                    onArtifact,
+                    onSaveArtifact,
+                    onShareArtifact,
+                    onOpenSavedArtifact,
+                    onClosePreview,
                 )
+                SessionTab.Plan -> PlanPane(state)
                 SessionTab.Info -> Text(
                     "id ${state.sessionId}\ncwd ${state.cwd}\nmodel ${state.model}\nmode ${state.status}\nask-default  yolo=${state.alwaysApprove}\nreconnecting=${state.reconnecting}",
                     color = Fg,
@@ -339,6 +358,12 @@ fun SessionScreen(
                 },
             )
         }
+        state.pendingPlan?.let { plan ->
+            PlanApprovalBar(plan.preview, onDecidePlan)
+        }
+        state.pendingQuestion?.let { q ->
+            UserQuestionBar(q, onAnswerQuestion, onCancelQuestion)
+        }
         state.pending?.let { perm ->
             PermissionBar(perm.toolName, perm.summary, perm.rawJson, perm.options, perm.expanded, onDecide, onTogglePerm)
         }
@@ -353,6 +378,9 @@ fun SessionScreen(
             onVoice = onVoice,
             listenArmed = state.listenArmed,
             onListenConsumed = onListenConsumed,
+            onHostAudio = onHostAudio,
+            hostStt = state.hostStt && state.whisperAvailable,
+            transcribing = state.transcribing,
             onAttach = onAttach,
             onDropAttach = onDropAttach,
             pinnedMcp = state.pinnedMcp,
@@ -371,6 +399,7 @@ private fun StatusBar(
     onSlash: (SlashCommand) -> Unit,
     onOpenContext: () -> Unit,
     onSettings: () -> Unit = {},
+    onTab: (SessionTab) -> Unit = {},
 ) {
     val spin = when {
         state.replaying -> "…"
@@ -413,6 +442,18 @@ private fun StatusBar(
         )
         TextButton(onClick = { onFont(-1) }) { Text("-", color = FgDim, fontFamily = FontFamily.Monospace) }
         TextButton(onClick = { onFont(1) }) { Text("+", color = FgDim, fontFamily = FontFamily.Monospace) }
+        TextButton(
+            onClick = {
+                if (state.tab == SessionTab.Artifacts) onTab(SessionTab.Transcript)
+                else onTab(SessionTab.Artifacts)
+            },
+        ) {
+            Text(
+                "art",
+                color = if (state.tab == SessionTab.Artifacts) Green else FgDim,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
         TextButton(onClick = onSettings) { Text("set", color = FgDim, fontFamily = FontFamily.Monospace) }
         TextButton(onClick = onDisconnect) { Text("list", color = FgDim, fontFamily = FontFamily.Monospace) }
     }
@@ -425,21 +466,30 @@ private fun TranscriptRow(
     bridgeUrl: String,
     bridgeToken: String,
     onToggleTool: (String) -> Unit,
+    speaking: Boolean = false,
+    onSpeak: (String, String) -> Unit = { _, _ -> },
 ) {
     when {
         item.kind == TranscriptKind.User -> {
             val text = (item.payload as? TranscriptPayload.Text)?.text.orEmpty()
-            UserPromptCard(text, fontSp)
+            UserPromptCard(text, fontSp, speaking) { onSpeak(item.id, text) }
         }
         item.kind == TranscriptKind.Assistant -> {
             val text = (item.payload as? TranscriptPayload.Text)?.text.orEmpty()
-            MarkdownBody(
-                source = text,
-                fontSp = fontSp,
-                color = Fg,
-                bridgeUrl = bridgeUrl,
-                bridgeToken = bridgeToken,
-            )
+            Column(Modifier.fillMaxWidth()) {
+                MarkdownBody(
+                    source = text,
+                    fontSp = fontSp,
+                    color = Fg,
+                    bridgeUrl = bridgeUrl,
+                    bridgeToken = bridgeToken,
+                )
+                DisableSelection {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        ReadAloudBtn(text, speaking) { onSpeak(item.id, text) }
+                    }
+                }
+            }
         }
         else -> SpeakerFrame(item.kind) {
     when (val p = item.payload) {
@@ -488,7 +538,6 @@ private fun TranscriptRow(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onToggleTool(item.id) }
                     .padding(vertical = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -497,20 +546,25 @@ private fun TranscriptRow(
                     color = Amber,
                     fontFamily = FontFamily.Monospace,
                     fontSize = (fontSp - 2).sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleTool(item.id) },
                 )
                 p.imageSrcs.forEach { src ->
                     HostImage(src, p.title, bridgeUrl, bridgeToken)
                 }
                 if (p.expanded && p.output.isNotBlank()) {
-                    Text(
-                        p.output,
-                        color = FgDim,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = (fontSp - 2).sp,
-                        modifier = Modifier
-                            .heightIn(max = 220.dp)
-                            .padding(start = 8.dp),
-                    )
+                    SelectionContainer {
+                        Text(
+                            p.output,
+                            color = FgDim,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = (fontSp - 2).sp,
+                            modifier = Modifier
+                                .heightIn(max = 220.dp)
+                                .padding(start = 8.dp),
+                        )
+                    }
                 }
             }
         }
@@ -521,13 +575,19 @@ private fun TranscriptRow(
 }
 
 @Composable
-private fun UserPromptCard(text: String, fontSp: Int) {
+private fun UserPromptCard(
+    text: String,
+    fontSp: Int,
+    speaking: Boolean = false,
+    onSpeak: () -> Unit = {},
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(PromptBg)
             .padding(horizontal = 10.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.Top,
     ) {
         Text(
             "❯",
@@ -536,15 +596,33 @@ private fun UserPromptCard(text: String, fontSp: Int) {
             fontSize = fontSp.sp,
             lineHeight = (fontSp * 1.4f).sp,
         )
-        Text(
-            text,
-            color = Fg,
-            fontFamily = FontFamily.Monospace,
-            fontSize = fontSp.sp,
-            lineHeight = (fontSp * 1.4f).sp,
-            modifier = Modifier.weight(1f),
-        )
+        SelectionContainer(modifier = Modifier.weight(1f)) {
+            Text(
+                text,
+                color = Fg,
+                fontFamily = FontFamily.Monospace,
+                fontSize = fontSp.sp,
+                lineHeight = (fontSp * 1.4f).sp,
+            )
+        }
+        DisableSelection {
+            ReadAloudBtn(text, speaking, onSpeak)
+        }
     }
+}
+
+@Composable
+private fun ReadAloudBtn(text: String, speaking: Boolean, onSpeak: () -> Unit) {
+    if (dev.grokback.app.voice.SpeakLine.forReadAloud(text).isBlank()) return
+    Text(
+        if (speaking) "stop" else "read",
+        color = if (speaking) Amber else FgDim,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 11.sp,
+        modifier = Modifier
+            .clickable(onClick = onSpeak)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+    )
 }
 
 @Composable
@@ -597,6 +675,90 @@ private fun SpeakerFrame(
             fontSize = 11.sp,
         )
         content()
+    }
+}
+
+@Composable
+private fun PlanApprovalBar(
+    preview: String,
+    onDecide: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(BgRaised)
+            .border(1.dp, Amber)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("plan approval", color = Amber, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+        Text(
+            preview,
+            color = Fg,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            modifier = Modifier.heightIn(max = 160.dp),
+        )
+        Text(
+            "changes uses the composer as feedback",
+            color = FgDim,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PermBtn("approve", Green, "approved") { onDecide("approved") }
+            PermBtn("changes", Amber, "changes") { onDecide("changes") }
+            PermBtn("abandon", Red, "abandoned") { onDecide("abandoned") }
+        }
+    }
+}
+
+@Composable
+private fun UserQuestionBar(
+    q: dev.grokback.app.data.PendingUserQuestion,
+    onAnswer: (String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    val cur = q.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(BgRaised)
+            .border(1.dp, Green)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        val n = q.questions.size
+        Text(
+            if (n > 1) "question  ${q.index + 1}/$n" else "question",
+            color = Green,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 13.sp,
+        )
+        if (cur != null) {
+            Text(cur.question, color = Fg, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        }
+        cur?.options.orEmpty().forEach { opt ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Line)
+                    .clickable { onAnswer(opt.label) }
+                    .padding(8.dp),
+            ) {
+                Text(opt.label, color = Green, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+                if (opt.description.isNotBlank()) {
+                    Text(opt.description, color = FgDim, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                }
+            }
+        }
+        Text(
+            "cancel",
+            color = Red,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            modifier = Modifier.clickable(onClick = onCancel).padding(vertical = 4.dp),
+        )
     }
 }
 
@@ -668,6 +830,9 @@ private fun Composer(
     onVoice: (String, Boolean) -> Unit,
     listenArmed: Boolean = false,
     onListenConsumed: () -> Unit = {},
+    onHostAudio: (ByteArray) -> Unit = {},
+    hostStt: Boolean = false,
+    transcribing: Boolean = false,
     onAttach: (android.net.Uri) -> Unit = {},
     onDropAttach: (String) -> Unit = {},
     pinnedMcp: List<String> = emptyList(),
@@ -676,15 +841,43 @@ private fun Composer(
 ) {
     val context = LocalContext.current
     var listening by remember { mutableStateOf(false) }
+    var hostRecording by remember { mutableStateOf(false) }
+    var hostCapMs by remember { mutableStateOf(dev.grokback.app.voice.WavRecorder.MAX_MS) }
     var micHint by remember { mutableStateOf<String?>(null) }
-    val recognizer = remember {
-        if (SpeechRecognizer.isRecognitionAvailable(context)) {
+    val hostRec = remember { dev.grokback.app.voice.WavRecorder() }
+    val recognizer = remember(hostStt) {
+        if (hostStt) null
+        else if (SpeechRecognizer.isRecognitionAvailable(context)) {
             SpeechRecognizer.createSpeechRecognizer(context)
         } else {
             null
         }
     }
+    fun finishHost() {
+        if (!hostRecording && !hostRec.isRunning) return
+        hostRecording = false
+        val wav = hostRec.stop()
+        when {
+            dev.grokback.app.voice.wavTooQuiet(wav) -> micHint = "no speech"
+            wav.size > 64 -> onHostAudio(wav)
+            else -> micHint = "too short"
+        }
+    }
+    fun startHost(capMs: Long = dev.grokback.app.voice.WavRecorder.MAX_MS) {
+        hostCapMs = capMs
+        if (hostRec.start()) {
+            hostRecording = true
+            listening = false
+            micHint = null
+        } else {
+            micHint = "mic failed"
+        }
+    }
     fun startListen() {
+        if (hostStt) {
+            startHost()
+            return
+        }
         val r = recognizer
         if (r == null) {
             micHint = "no speech recognizer"
@@ -756,10 +949,20 @@ private fun Composer(
         )
         onDispose { }
     }
-    LaunchedEffect(listenArmed, running) {
-        if (listenArmed && !running && !listening) {
-            startListen()
+    LaunchedEffect(listenArmed, running, hostStt) {
+        if (listenArmed && !running && !listening && !hostRecording) {
+            if (hostStt) startHost(dev.grokback.app.voice.WavRecorder.LISTEN_MS) else startListen()
             onListenConsumed()
+        }
+    }
+    LaunchedEffect(hostRecording, hostCapMs) {
+        if (!hostRecording) return@LaunchedEffect
+        delay(hostCapMs)
+        if (hostRecording) finishHost()
+    }
+    DisposableEffect(hostRec) {
+        onDispose {
+            if (hostRec.isRunning) hostRec.stop()
         }
     }
 
@@ -801,75 +1004,179 @@ private fun Composer(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(8.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Box(
+        val hint = micHint
+            ?: when {
+                transcribing -> "transcribing…"
+                hostRecording -> "rec  ·  tap mic to send"
+                else -> "❯  type  ·  /  ·  @"
+            }
+        val hintColor = if (micHint != null || hostRecording || transcribing) Amber else FgDim
+        BasicTextField(
+            value = value,
+            onValueChange = onChange,
+            textStyle = TextStyle(
+                color = Fg,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+            ),
+            cursorBrush = SolidColor(Green),
             modifier = Modifier
                 .weight(1f)
+                .widthIn(min = 0.dp)
                 .background(Bg)
-                .padding(8.dp),
-        ) {
-            if (value.isEmpty()) {
-                Text(
-                    micHint ?: "❯  type  ·  /  ·  @  ·  att  ·  mic",
-                    color = if (micHint != null) Amber else FgDim,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 13.sp,
-                )
-            }
-            BasicTextField(
-                value = value,
-                onValueChange = onChange,
-                textStyle = TextStyle(color = Fg, fontFamily = FontFamily.Monospace, fontSize = 13.sp),
-                cursorBrush = SolidColor(Green),
-                modifier = Modifier.fillMaxWidth(),
-                maxLines = 6,
-            )
-        }
-        TextButton(
-            onClick = onOpenMcp,
-            enabled = !running,
-        ) {
-            Text("@", color = if (pinnedMcp.isNotEmpty()) Green else FgDim, fontFamily = FontFamily.Monospace)
-        }
-        TextButton(
-            onClick = { pickFiles.launch("*/*") },
-            enabled = !running,
-        ) {
-            Text("att", color = if (attachments.isNotEmpty()) Green else FgDim, fontFamily = FontFamily.Monospace)
-        }
-        TextButton(
-            onClick = {
-                if (listening) {
-                    recognizer?.stopListening()
-                    listening = false
-                    return@TextButton
-                }
-                val granted = ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.RECORD_AUDIO,
-                ) == PackageManager.PERMISSION_GRANTED
-                if (!granted) {
-                    micPerm.launch(Manifest.permission.RECORD_AUDIO)
-                } else {
-                    startListen()
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            minLines = 1,
+            maxLines = 6,
+            decorationBox = { inner ->
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty()) {
+                        Text(
+                            hint,
+                            color = hintColor,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    inner()
                 }
             },
-        ) {
-            Text(if (listening) "rec" else "mic", color = if (listening) Amber else FgDim, fontFamily = FontFamily.Monospace)
-        }
+        )
+        ComposerAction("@", if (pinnedMcp.isNotEmpty()) Green else FgDim, enabled = !running, onClick = onOpenMcp)
+        ComposerAction(
+            "att",
+            if (attachments.isNotEmpty()) Green else FgDim,
+            enabled = !running,
+            onClick = { pickFiles.launch("*/*") },
+        )
+        ComposerAction(
+            when {
+                transcribing -> "…"
+                hostRecording || listening -> "rec"
+                else -> "mic"
+            },
+            if (hostRecording || listening || transcribing) Amber else FgDim,
+            onClick = {
+                when {
+                    hostRecording -> finishHost()
+                    listening -> {
+                        recognizer?.stopListening()
+                        listening = false
+                    }
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO,
+                    ) != PackageManager.PERMISSION_GRANTED -> {
+                        micPerm.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                    else -> startListen()
+                }
+            },
+        )
         if (running) {
-            TextButton(onClick = onCancel) {
-                Text("stop", color = Red, fontFamily = FontFamily.Monospace)
-            }
+            ComposerAction("stop", Red, onClick = onCancel)
         } else {
-            TextButton(onClick = onSend, enabled = value.isNotBlank() || attachments.isNotEmpty()) {
-                Text("send", color = Green, fontFamily = FontFamily.Monospace)
-            }
+            ComposerAction(
+                "send",
+                Green,
+                enabled = value.isNotBlank() || attachments.isNotEmpty(),
+                onClick = onSend,
+            )
         }
     }
+    }
+}
+
+@Composable
+private fun ComposerAction(
+    label: String,
+    color: Color,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Text(
+        label,
+        color = if (enabled) color else FgDim,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 13.sp,
+        modifier = Modifier
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 8.dp),
+    )
+}
+
+@Composable
+private fun PlanPane(state: UiState) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        val mode = state.planMode.ifBlank { "—" }
+        Text(
+            "todos  ·  mode $mode",
+            color = FgDim,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+        )
+        if (state.planTodos.isEmpty()) {
+            Text(
+                "# no todos",
+                color = FgDim,
+                fontFamily = FontFamily.Monospace,
+                fontSize = state.fontSp.sp,
+            )
+        } else {
+            state.planTodos.forEach { todo ->
+                val mark = PlanParse.mark(todo.status)
+                val color = when (todo.status.lowercase()) {
+                    "in_progress", "in-progress" -> Amber
+                    "completed", "complete" -> Green
+                    "cancelled", "canceled" -> FgDim
+                    else -> Fg
+                }
+                Text(
+                    "$mark  ${todo.content}",
+                    color = color,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = state.fontSp.sp,
+                    lineHeight = (state.fontSp * 1.25f).sp,
+                )
+            }
+        }
+        Text(
+            "plan.md",
+            color = FgDim,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+        if (state.planMd.isBlank()) {
+            Text(
+                "# no plan.md",
+                color = FgDim,
+                fontFamily = FontFamily.Monospace,
+                fontSize = state.fontSp.sp,
+            )
+        } else {
+            MarkdownBody(
+                source = state.planMd,
+                fontSp = state.fontSp,
+                color = Fg,
+                bridgeUrl = state.bridgeUrl,
+                bridgeToken = state.bridgeToken,
+            )
+        }
     }
 }
 
@@ -882,7 +1189,7 @@ private fun TabBar(tab: SessionTab, onTab: (SessionTab) -> Unit) {
             .padding(horizontal = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        SessionTab.entries.forEach { t ->
+        SessionTab.entries.filter { it != SessionTab.Artifacts }.forEach { t ->
             TextButton(onClick = { onTab(t) }) {
                 Text(
                     t.name.lowercase(),
@@ -899,77 +1206,188 @@ private fun TabBar(tab: SessionTab, onTab: (SessionTab) -> Unit) {
 private fun ArtifactPane(
     state: UiState,
     onArtifact: (Artifact) -> Unit,
+    onSaveArtifact: (Artifact) -> Unit,
+    onShareArtifact: (Artifact) -> Unit,
+    onOpenSavedArtifact: () -> Unit,
     onClosePreview: () -> Unit,
 ) {
     val preview = state.preview
-    if (preview != null && HostMedia.isRaster(preview.path)) {
-        Column(Modifier.fillMaxSize().padding(12.dp)) {
-            TextButton(onClick = onClosePreview) {
-                Text("← ${preview.title}", color = Green, fontFamily = FontFamily.Monospace)
-            }
-            HostImage(preview.path, preview.title, state.bridgeUrl, state.bridgeToken)
-        }
-        return
-    }
-    if (preview?.html != null) {
-        Column(Modifier.fillMaxSize()) {
-            TextButton(onClick = onClosePreview) {
-                Text("← ${preview.title}", color = Green, fontFamily = FontFamily.Monospace)
-            }
-            ArtifactWebView(preview.html)
-        }
-        return
-    }
-    val grouped = remember(state.artifacts) { groupArtifacts(state.artifacts) }
-    var collapsed by remember { mutableStateOf(setOf<String>()) }
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        if (state.artifacts.isEmpty()) {
-            item {
-                Text(
-                    "no artifacts yet · drop files in ~/agent-artifacts/local/artifacts/{kicad,plots,docs,builds}/",
-                    color = FgDim,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                )
-            }
-        }
-        grouped.forEach { (kind, files) ->
-            val open = kind !in collapsed
-            item(key = "kind-$kind") {
-                Text(
-                    "${if (open) "▾" else "▸"}  $kind/  ${files.size}",
-                    color = if (open) Green else FgDim,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(BgRaised)
-                        .border(1.dp, Line)
-                        .clickable {
-                            collapsed = if (open) collapsed + kind else collapsed - kind
-                        }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                )
-            }
-            if (open) {
-                items(files, key = { it.path }) { a ->
-                    Text(
-                        a.title + "\n  " + a.relative.ifBlank { a.path },
-                        color = Fg,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, Line)
-                            .clickable { onArtifact(a) }
-                            .padding(start = 16.dp, top = 8.dp, end = 8.dp, bottom = 8.dp),
+    val notice = state.artifactSaveNotice
+    Column(Modifier.fillMaxSize()) {
+        if (!notice.isNullOrBlank()) {
+            Text(
+                notice,
+                color = if (notice.contains("fail")) Red else Green,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(BgRaised)
+                    .clickable(
+                        enabled = !state.artifactSaveUri.isNullOrBlank(),
+                        onClick = onOpenSavedArtifact,
                     )
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+        }
+        when {
+            preview != null && HostMedia.isRaster(preview.path) -> {
+                ArtifactPreviewBar(preview, state.artifactBusyPath, onClosePreview, onSaveArtifact, onShareArtifact)
+                HostImage(preview.path, preview.title, state.bridgeUrl, state.bridgeToken)
+            }
+            preview?.html != null -> {
+                ArtifactPreviewBar(preview, state.artifactBusyPath, onClosePreview, onSaveArtifact, onShareArtifact)
+                ArtifactWebView(preview.html)
+            }
+            else -> {
+                val grouped = remember(state.artifacts) { groupArtifacts(state.artifacts) }
+                var collapsed by remember { mutableStateOf(setOf<String>()) }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize().padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (state.artifacts.isEmpty()) {
+                        item {
+                            Text(
+                                "no artifacts yet · drop files in ~/agent-artifacts/local/artifacts/{kicad,plots,docs,builds}/",
+                                color = FgDim,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                    grouped.forEach { (kind, files) ->
+                        val open = kind !in collapsed
+                        item(key = "kind-$kind") {
+                            Text(
+                                "${if (open) "▾" else "▸"}  $kind/  ${files.size}",
+                                color = if (open) Green else FgDim,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(BgRaised)
+                                    .border(1.dp, Line)
+                                    .clickable {
+                                        collapsed = if (open) collapsed + kind else collapsed - kind
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
+                        if (open) {
+                            items(files, key = { it.path }) { a ->
+                                ArtifactRow(
+                                    a = a,
+                                    busy = state.artifactBusyPath == a.path,
+                                    onOpen = { onArtifact(a) },
+                                    onSave = { onSaveArtifact(a) },
+                                    onShare = { onShareArtifact(a) },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ArtifactPreviewBar(
+    preview: Artifact,
+    busyPath: String?,
+    onClosePreview: () -> Unit,
+    onSaveArtifact: (Artifact) -> Unit,
+    onShareArtifact: (Artifact) -> Unit,
+) {
+    val busy = busyPath == preview.path
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(onClick = onClosePreview, modifier = Modifier.weight(1f)) {
+            Text(
+                "← ${preview.title}",
+                color = Green,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Text(
+            if (busy) "…" else "save",
+            color = if (busy) FgDim else Green,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            modifier = Modifier
+                .clickable(enabled = !busy) { onSaveArtifact(preview) }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        )
+        Text(
+            "share",
+            color = if (busy) FgDim else Fg,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            modifier = Modifier
+                .clickable(enabled = !busy) { onShareArtifact(preview) }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        )
+    }
+}
+
+@Composable
+private fun ArtifactRow(
+    a: Artifact,
+    busy: Boolean,
+    onOpen: () -> Unit,
+    onSave: () -> Unit,
+    onShare: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, Line)
+            .padding(start = 16.dp, top = 8.dp, end = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .clickable(onClick = onOpen),
+        ) {
+            Text(
+                a.title,
+                color = Fg,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
+            )
+            Text(
+                "  " + a.relative.ifBlank { a.path },
+                color = FgDim,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+            )
+        }
+        Text(
+            if (busy) "…" else "save",
+            color = if (busy) FgDim else Green,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            modifier = Modifier
+                .clickable(enabled = !busy, onClick = onSave)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+        )
+        Text(
+            "share",
+            color = if (busy) FgDim else Fg,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            modifier = Modifier
+                .clickable(enabled = !busy, onClick = onShare)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+        )
     }
 }
 

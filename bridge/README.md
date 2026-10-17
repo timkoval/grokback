@@ -52,6 +52,6 @@ GET  /v1/app/latest              # { available, versionCode, versionName, sha256
 GET  /v1/app/apk                 # application/vnd.android.package-archive
 ```
 
-Workstream records live in `$GROK_HOME/workstreams/` (`index.json` + `{id}.json`). Home id is the literal `home`. Live cap is 4 (8 if `X-Grokback-Surface: desktop`). Bootstrap cwd: body → existing live home (ignored if already live) → `GROKBACK_HOME_CWD` → `~/life` if that dir exists → `$HOME`. The phone still drives ACP `session/new` / `session/resume`; attach JSON uses `id` = workstream id and `acpSessionId` = ACP id.
+Workstream records live in `$GROK_HOME/workstreams/` (`index.json` + `{id}.json`). Home id is the literal `home`. Live cap is 8 (16 if `X-Grokback-Surface: desktop`). The desktop TUI (`scrollback/tui`, binary `grokback`) always sends that header. Bootstrap cwd: body → existing live home (ignored if already live) → `GROKBACK_HOME_CWD` → `~/life` if that dir exists → `$HOME`. The phone still drives ACP `session/new` / `session/resume`; attach JSON uses `id` = workstream id and `acpSessionId` = ACP id.
 
 Set `apk` in the TOML (or `--apk` / `GROKBACK_APK`) so the phone can self-update over the same Tailscale URL. Config search order: `--config` / positional / `GROKBACK_BRIDGE_CONFIG` / `./grokback-bridge.toml` / `./bridge/grokback-bridge.toml` / `~/.grok/grokback-bridge.toml`.

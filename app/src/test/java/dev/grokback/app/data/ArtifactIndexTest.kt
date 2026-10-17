@@ -25,4 +25,25 @@ class ArtifactIndexTest {
         val keys = ArtifactIndex.group(items).map { it.first }
         assertEquals(listOf("kicad", "plots", "docs"), keys)
     }
+
+    @Test
+    fun downloadNameFromPath() {
+        assertEquals(
+            "Tim_Koval_Geotab_Cover.pdf",
+            ArtifactIndex.downloadName(
+                "/home/you/agent-artifacts/local/artifacts/docs/cv-lane1/Tim_Koval_Geotab_Cover.pdf",
+                "cover",
+            ),
+        )
+    }
+
+    @Test
+    fun downloadNameSanitizes() {
+        assertEquals(
+            "resume_v2.pdf",
+            ArtifactIndex.downloadName("/tmp/resume v2.pdf"),
+        )
+        assertEquals("artifact", ArtifactIndex.downloadName("", ""))
+        assertEquals("notes.md", ArtifactIndex.downloadName("", "notes.md"))
+    }
 }

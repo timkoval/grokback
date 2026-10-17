@@ -7,6 +7,8 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 mod knowledge;
+mod plan;
+mod speech;
 mod workstreams;
 
 use axum::routing::{get, patch, post};
@@ -65,6 +67,18 @@ struct Args {
     apk_version_code: Option<i64>,
     #[arg(long, env = "GROKBACK_APK_VERSION_NAME")]
     apk_version_name: Option<String>,
+    /// `whisper-cli` binary for host STT.
+    #[arg(long, env = "GROKBACK_WHISPER_BIN")]
+    whisper_bin: Option<PathBuf>,
+    /// ggml Whisper model (`ggml-base.bin`).
+    #[arg(long, env = "GROKBACK_WHISPER_MODEL")]
+    whisper_model: Option<PathBuf>,
+    /// Piper TTS binary.
+    #[arg(long, env = "GROKBACK_PIPER_BIN")]
+    piper_bin: Option<PathBuf>,
+    /// Directory of Piper `.onnx` voices.
+    #[arg(long, env = "GROKBACK_PIPER_DIR")]
+    piper_dir: Option<PathBuf>,
 }
 
 /// On-disk config. CLI / env win over these keys. Never commit a filled copy.
@@ -84,6 +98,10 @@ struct FileConfig {
     apk: Option<PathBuf>,
     apk_version_code: Option<i64>,
     apk_version_name: Option<String>,
+    whisper_bin: Option<PathBuf>,
+    whisper_model: Option<PathBuf>,
+    piper_bin: Option<PathBuf>,
+    piper_dir: Option<PathBuf>,
 }
 
 struct Settings {
@@ -99,6 +117,10 @@ struct Settings {
     apk: Option<PathBuf>,
     apk_version_code: Option<i64>,
     apk_version_name: Option<String>,
+    whisper_bin: Option<PathBuf>,
+    whisper_model: Option<PathBuf>,
+    piper_bin: Option<PathBuf>,
+    piper_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -114,6 +136,10 @@ pub(crate) struct App {
     apk: Option<PathBuf>,
     apk_version_code: Option<i64>,
     apk_version_name: Option<String>,
+    pub(crate) whisper_bin: PathBuf,
+    pub(crate) whisper_model: PathBuf,
+    pub(crate) piper_bin: PathBuf,
+    pub(crate) piper_dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -148,7 +174,9 @@ struct NewSessionBody {
 #[derive(Deserialize)]
 struct ArtifactQuery {
     session: Option<String>,
-    /// Optional cwd basename / kind prefix (`kicad`, `scrollback`, …).
+    /// Ignored. Kept so older phones that still send cwd basename keep working.
+    /// The index is host-global (kind folders), not per workstream/cwd.
+    #[allow(dead_code)]
     project: Option<String>,
 }
 
@@ -218,6 +246,10 @@ fn merge_settings(args: Args, file: FileConfig) -> Settings {
         apk: pick(args.apk, file.apk),
         apk_version_code: pick(args.apk_version_code, file.apk_version_code),
         apk_version_name: pick(args.apk_version_name, file.apk_version_name),
+        whisper_bin: pick(args.whisper_bin, file.whisper_bin),
+        whisper_model: pick(args.whisper_model, file.whisper_model),
+        piper_bin: pick(args.piper_bin, file.piper_bin),
+        piper_dir: pick(args.piper_dir, file.piper_dir),
     }
 }
 
@@ -304,6 +336,18 @@ async fn health(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
         "apk": inspect_apk(app.as_ref()).is_some(),
+        "whisper": speech::available(app.as_ref()),
+        "whisperModel": if speech::available(app.as_ref()) {
+            speech::model_label(app.as_ref())
+        } else {
+            String::new()
+        },
+        "piper": speech::piper_available(app.as_ref()),
+        "piperVoice": if speech::piper_available(app.as_ref()) {
+            speech::piper_label(app.as_ref())
+        } else {
+            String::new()
+        },
     }))
 }
 
@@ -492,6 +536,17 @@ async fn get_session(
         .ok_or(StatusCode::NOT_FOUND)
 }
 
+async fn session_plan(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<plan::PlanSnapshot>, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    let jsonl = session_jsonl(&app, &id).ok_or(StatusCode::NOT_FOUND)?;
+    let dir = jsonl.parent().ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(plan::snapshot(dir)))
+}
+
 const DOMAIN_KINDS: &[&str] = &["kicad", "plots", "docs", "builds"];
 
 const SKIP_DIRS: &[&str] = &[
@@ -569,16 +624,6 @@ struct ArtifactFile {
     kind: String,
 }
 
-fn artifact_matches_project(f: &ArtifactFile, project: Option<&str>) -> bool {
-    let Some(p) = project.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    let p = p.to_ascii_lowercase();
-    f.kind.eq_ignore_ascii_case(&p)
-        || f.relative.to_ascii_lowercase().starts_with(&format!("{p}/"))
-        || f.relative.to_ascii_lowercase().contains(&p)
-}
-
 fn list_previewable(root: &FsPath) -> Vec<ArtifactFile> {
     if !root.is_dir() {
         return Vec::new();
@@ -648,7 +693,6 @@ async fn list_artifacts(
     let sid = q.session.unwrap_or_default();
     let items = list_previewable(&app.artifacts_root)
         .iter()
-        .filter(|f| artifact_matches_project(f, q.project.as_deref()))
         .map(|f| artifact_json(f, &sid))
         .collect();
     Ok(Json(items))
@@ -661,10 +705,7 @@ async fn artifacts_index(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     require_auth(State(app.clone()), headers).await?;
     let sid = q.session.unwrap_or_default();
-    let files: Vec<_> = list_previewable(&app.artifacts_root)
-        .into_iter()
-        .filter(|f| artifact_matches_project(f, q.project.as_deref()))
-        .collect();
+    let files: Vec<_> = list_previewable(&app.artifacts_root);
     let kinds = kinds_summary(&files);
     let listed: Vec<_> = files.iter().map(|f| artifact_json(f, &sid)).collect();
     Ok(Json(serde_json::json!({
@@ -712,8 +753,30 @@ async fn get_artifact(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_of(&path))
+        .header(header::CONTENT_DISPOSITION, content_disposition(&path))
+        .header(header::CONTENT_LENGTH, bytes.len())
         .body(Body::from(bytes))
         .unwrap())
+}
+
+fn content_disposition(path: &FsPath) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let ascii: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii = ascii.trim_matches(|c| c == '_' || c == '.');
+    let ascii = if ascii.is_empty() { "artifact" } else { ascii };
+    format!("attachment; filename=\"{ascii}\"")
 }
 
 fn inspect_apk(app: &App) -> Option<ApkInfo> {
@@ -981,7 +1044,7 @@ fn is_transcript_params(params: &serde_json::Value) -> bool {
         .unwrap_or("");
     matches!(
         kind,
-        "user_message_chunk" | "agent_message_chunk" | "turn_completed"
+        "user_message_chunk" | "agent_message_chunk" | "turn_completed" | "plan"
     )
 }
 
@@ -1139,6 +1202,10 @@ async fn main() {
         .unwrap_or_else(|| format!("http://{}", settings.bind));
     let artifacts = artifacts_root(settings.artifacts_root.as_ref());
     ensure_domain_dirs(&artifacts);
+    let whisper_bin = speech::resolve_bin(settings.whisper_bin.clone());
+    let whisper_model = speech::resolve_model(settings.whisper_model.clone(), &grok);
+    let piper_bin = speech::resolve_piper_bin(settings.piper_bin.clone());
+    let piper_dir = speech::resolve_piper_dir(settings.piper_dir.clone(), &grok);
     let app = Arc::new(App {
         token: token.clone(),
         agent_ws: settings.agent_ws.clone(),
@@ -1151,6 +1218,10 @@ async fn main() {
         apk: settings.apk.clone(),
         apk_version_code: settings.apk_version_code,
         apk_version_name: settings.apk_version_name.clone(),
+        whisper_bin,
+        whisper_model,
+        piper_bin,
+        piper_dir,
     });
 
     let router = Router::new()
@@ -1159,6 +1230,7 @@ async fn main() {
         .route("/v1/sessions/{id}", get(get_session))
         .route("/v1/sessions/{id}/attach", post(attach))
         .route("/v1/sessions/{id}/updates", get(tail_updates))
+        .route("/v1/sessions/{id}/plan", get(session_plan))
         .route("/v1/workstreams", get(workstreams::list).post(workstreams::create))
         .route("/v1/bots", get(workstreams::list_bots).post(workstreams::create_bot))
         .route(
@@ -1209,6 +1281,14 @@ async fn main() {
         .route("/v1/pairing/approve", post(pairing_approve))
         .route("/v1/app/latest", get(app_latest))
         .route("/v1/app/apk", get(app_apk))
+        .route(
+            "/v1/speech/transcribe",
+            post(speech::transcribe).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/speech/speak",
+            post(speech::speak).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .with_state(app.clone());
 
     let listener = tokio::net::TcpListener::bind(settings.bind)
@@ -1228,6 +1308,26 @@ async fn main() {
             info.size
         ),
         None => eprintln!("apk: (none · pass --apk to enable phone self-update)"),
+    }
+    if speech::available(app.as_ref()) {
+        eprintln!(
+            "whisper: {}  {}",
+            app.whisper_bin.display(),
+            app.whisper_model.display()
+        );
+    } else {
+        eprintln!(
+            "whisper: (none · set GROKBACK_WHISPER_BIN + ggml model under ~/.grok/whisper)"
+        );
+    }
+    if speech::piper_available(app.as_ref()) {
+        eprintln!(
+            "piper: {}  {}",
+            app.piper_bin.display(),
+            app.piper_dir.display()
+        );
+    } else {
+        eprintln!("piper: (none · set GROKBACK_PIPER_BIN + voices under ~/.grok/piper)");
     }
     print_pairing_qr(app.as_ref());
     let ticker_app = app.clone();
@@ -1284,6 +1384,10 @@ apk = "/tmp/app-debug.apk"
             apk: None,
             apk_version_code: None,
             apk_version_name: None,
+            whisper_bin: None,
+            whisper_model: None,
+            piper_bin: None,
+            piper_dir: None,
         };
         let s = merge_settings(args, file);
         assert_eq!(s.host_name, "from-cli");
@@ -1298,24 +1402,24 @@ apk = "/tmp/app-debug.apk"
     }
 
     #[test]
-    fn artifact_project_filter_is_prefix_or_kind() {
-        let f = ArtifactFile {
-            path: PathBuf::from("/tmp/kicad/board.html"),
-            relative: "kicad/board.html".into(),
-            kind: "kicad".into(),
-        };
-        assert!(artifact_matches_project(&f, None));
-        assert!(artifact_matches_project(&f, Some("kicad")));
-        assert!(!artifact_matches_project(&f, Some("plots")));
-    }
-
-    #[test]
     fn mime_covers_console_types() {
         assert_eq!(mime_of(FsPath::new("a.html")), "text/html");
         assert_eq!(mime_of(FsPath::new("a.svg")), "image/svg+xml");
         assert_eq!(mime_of(FsPath::new("a.md")), "text/markdown");
         assert_eq!(mime_of(FsPath::new("a.pdf")), "application/pdf");
         assert_eq!(mime_of(FsPath::new("a.bin")), "application/octet-stream");
+    }
+
+    #[test]
+    fn content_disposition_is_quoted_ascii() {
+        assert_eq!(
+            content_disposition(FsPath::new("docs/Tim_Koval_Geotab_Cover.pdf")),
+            "attachment; filename=\"Tim_Koval_Geotab_Cover.pdf\""
+        );
+        assert_eq!(
+            content_disposition(FsPath::new("a/resume v2.pdf")),
+            "attachment; filename=\"resume_v2.pdf\""
+        );
     }
 
     #[test]

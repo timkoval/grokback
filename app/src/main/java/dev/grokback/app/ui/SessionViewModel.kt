@@ -17,15 +17,22 @@ import dev.grokback.app.data.ArchiveHit
 import dev.grokback.app.data.KnowledgeHit
 import dev.grokback.app.data.Artifact
 import dev.grokback.app.data.ArtifactIndex
+import dev.grokback.app.data.ArtifactSave
 import dev.grokback.app.data.CachedSession
 import dev.grokback.app.data.Filter
 import dev.grokback.app.data.McpRef
 import dev.grokback.app.data.PendingPermission
+import dev.grokback.app.data.PendingPlanApproval
+import dev.grokback.app.data.PendingUserQuestion
+import dev.grokback.app.acp.ExtMethodParse
 import dev.grokback.app.data.PromptAttachment
 import dev.grokback.app.data.PermissionChoice
 import dev.grokback.app.data.SessionRef
 import dev.grokback.app.data.SessionStatus
 import dev.grokback.app.data.WorkstreamRef
+import dev.grokback.app.data.PlanParse
+import dev.grokback.app.data.PlanSnapshot
+import dev.grokback.app.data.PlanTodo
 import dev.grokback.app.data.SessionTab
 import dev.grokback.app.data.SlashCommand
 import dev.grokback.app.data.TranscriptItem
@@ -46,6 +53,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -81,6 +89,8 @@ data class UiState(
     val status: SessionStatus = SessionStatus.Unknown,
     val items: List<TranscriptItem> = emptyList(),
     val pending: PendingPermission? = null,
+    val pendingPlan: PendingPlanApproval? = null,
+    val pendingQuestion: PendingUserQuestion? = null,
     val composer: String = "",
     val fontSp: Int = 16,
     val sessions: List<SessionRef> = emptyList(),
@@ -90,7 +100,13 @@ data class UiState(
     val tab: SessionTab = SessionTab.Transcript,
     val artifacts: List<Artifact> = emptyList(),
     val preview: Artifact? = null,
-    val planText: String = "",
+    val artifactBusyPath: String? = null,
+    val artifactSaveNotice: String? = null,
+    val artifactSaveUri: String? = null,
+    val artifactSaveMime: String? = null,
+    val planTodos: List<PlanTodo> = emptyList(),
+    val planMd: String = "",
+    val planMode: String = "",
     val commands: List<SlashCommand> = emptyList(),
     val paletteOpen: Boolean = false,
     val replaying: Boolean = false,
@@ -132,7 +148,20 @@ data class UiState(
     val knowledgeHits: List<KnowledgeHit> = emptyList(),
     val nextRoutineHint: String? = null,
     val ttsEnabled: Boolean = true,
+    val ttsRate: Float = 0.95f,
+    val ttsVoice: String = "",
+    val ttsVoices: List<dev.grokback.app.voice.TtsVoiceOpt> = emptyList(),
+    val hostStt: Boolean = true,
+    val hostPiper: Boolean = true,
+    val listenAfterSpeak: Boolean = false,
+    val whisperAvailable: Boolean = false,
+    val whisperModel: String = "",
+    val piperAvailable: Boolean = false,
+    val piperVoice: String = "",
+    val transcribing: Boolean = false,
+    val speechLocale: String = "",
     val listenArmed: Boolean = false,
+    val speakingItemId: String? = null,
 ) {
     val updateReady: Boolean
         get() {
@@ -179,6 +208,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     private val bridge = BridgeClient()
     private val appCtx = application
     private val tts = dev.grokback.app.voice.DeviceTts(application)
+    private val piper = dev.grokback.app.voice.HostPiper(application)
     private var voiceTouched = false
     private var listenAfterTurn = false
 
@@ -197,6 +227,11 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             unlocked = !store.biometric,
             autoScroll = store.autoScroll,
             ttsEnabled = store.ttsEnabled,
+            ttsRate = store.ttsRate,
+            ttsVoice = store.ttsVoice,
+            hostStt = store.hostStt,
+            hostPiper = store.hostPiper,
+            listenAfterSpeak = store.listenAfterSpeak,
             homeMode = store.homeMode,
             installedVersionCode = AppUpdate.installedCode(application),
             installedVersionName = AppUpdate.installedName(application),
@@ -249,6 +284,14 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     private val injectedTopicByStream = mutableMapOf<String, String>() // /topic reset only
 
     init {
+        tts.rate = store.ttsRate
+        tts.preferredVoice = store.ttsVoice
+        tts.onReady = {
+            viewModelScope.launch(Dispatchers.Default) {
+                val voices = tts.listVoices()
+                _state.update { it.copy(ttsVoices = voices) }
+            }
+        }
         if (store.workstreamsHome && store.cwd.isBlank()) {
             store.cwd = lifeCwd()
         }
@@ -256,8 +299,11 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             client.events.collect { ev -> handleEvent(ev) }
         }
         if (store.hasHost()) {
-            if (store.workstreamsHome) openHomeWorkstream()
-            else refreshSessions()
+            viewModelScope.launch {
+                yield()
+                if (store.workstreamsHome) bootstrapHomeWorkstream()
+                else refreshSessions()
+            }
         }
     }
 
@@ -290,23 +336,156 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     fun onTts(v: Boolean) {
         store.ttsEnabled = v
-        _state.update { it.copy(ttsEnabled = v) }
-        if (!v) tts.stop()
+        _state.update { it.copy(ttsEnabled = v, speakingItemId = if (v) it.speakingItemId else null) }
+        if (!v) {
+            tts.stop()
+            piper.stop()
+        }
+    }
+
+    fun onTtsRate() {
+        val next = dev.grokback.app.voice.SpeakLine.nextRate(store.ttsRate)
+        store.ttsRate = next
+        tts.rate = next
+        _state.update { it.copy(ttsRate = next) }
+    }
+
+    fun onTtsVoice() {
+        val voices = tts.listVoices()
+        if (voices.isEmpty()) {
+            tts.ensure()
+            return
+        }
+        val names = listOf("") + voices.map { it.name }
+        val i = names.indexOf(store.ttsVoice).let { if (it < 0) 0 else it }
+        val next = names[(i + 1) % names.size]
+        store.ttsVoice = next
+        tts.preferredVoice = next
+        _state.update { it.copy(ttsVoice = next, ttsVoices = voices) }
+    }
+
+    fun previewTts() {
+        val ru = _state.value.speechLocale.startsWith("ru")
+        speakOut(if (ru) "Проверка речи." else "Grokback. Speech check.")
+    }
+
+    fun onHostStt(v: Boolean) {
+        store.hostStt = v
+        _state.update { it.copy(hostStt = v) }
+    }
+
+    fun onHostPiper(v: Boolean) {
+        store.hostPiper = v
+        _state.update { it.copy(hostPiper = v) }
+        if (!v) piper.stop()
+    }
+
+    fun onListenAfterSpeak(v: Boolean) {
+        store.listenAfterSpeak = v
+        _state.update { it.copy(listenAfterSpeak = v) }
     }
 
     fun consumedListen() = _state.update { it.copy(listenArmed = false) }
 
+    /** Explicit per-message read. Works even when Settings speak (auto) is off. Tap again to stop. */
+    fun speakItem(id: String, text: String) {
+        if (_state.value.speakingItemId == id) {
+            tts.stop()
+            piper.stop()
+            _state.update { it.copy(speakingItemId = null) }
+            return
+        }
+        val line = dev.grokback.app.voice.SpeakLine.forReadAloud(text)
+        if (line.isBlank()) return
+        noteSpeechLocale(line)
+        _state.update { it.copy(speakingItemId = id) }
+        speakOut(line) {
+            _state.update { s ->
+                if (s.speakingItemId == id) s.copy(speakingItemId = null) else s
+            }
+        }
+    }
+
+    fun onHostAudio(wav: ByteArray) {
+        viewModelScope.launch {
+            val s = _state.value
+            if (s.bridgeUrl.isBlank() || s.bridgeToken.isBlank()) {
+                _state.update { it.copy(transcribing = false) }
+                return@launch
+            }
+            _state.update { it.copy(transcribing = true) }
+            val lang = when {
+                s.speechLocale.startsWith("ru") -> "ru"
+                s.speechLocale.startsWith("en") -> "en"
+                else -> "auto"
+            }
+            val text = runCatching {
+                bridge.transcribe(s.bridgeUrl, s.bridgeToken, wav, lang)
+            }.getOrNull()
+            _state.update { it.copy(transcribing = false) }
+            if (!text.isNullOrBlank()) onVoiceFinal(text, true)
+        }
+    }
+
+    private fun noteSpeechLocale(text: String) {
+        val tag = dev.grokback.app.voice.SpeakLine.localeTag(text)
+        if (tag.isNotEmpty()) _state.update { it.copy(speechLocale = tag) }
+    }
+
+    private fun applyHealth(h: dev.grokback.app.acp.BridgeClient.Health) {
+        _state.update {
+            it.copy(
+                bridgeOk = h.ok,
+                whisperAvailable = h.whisper,
+                whisperModel = h.whisperModel,
+                piperAvailable = h.piper,
+                piperVoice = h.piperVoice,
+            )
+        }
+    }
+
+    private fun speakOut(text: String, then: (() -> Unit)? = null) {
+        val s = _state.value
+        val useHost = s.hostPiper && s.piperAvailable && s.bridgeUrl.isNotBlank() && s.bridgeToken.isNotBlank()
+        if (!useHost) {
+            tts.speak(text, then)
+            return
+        }
+        tts.stop()
+        piper.stop()
+        val lang = if (dev.grokback.app.voice.SpeakLine.localeTag(text).startsWith("ru")) "ru" else "en"
+        val scale = dev.grokback.app.voice.SpeakLine.lengthScale(s.ttsRate)
+        viewModelScope.launch {
+            val wav = runCatching {
+                bridge.speak(s.bridgeUrl, s.bridgeToken, text, lang, scale)
+            }.getOrNull()
+            if (wav == null) {
+                tts.speak(text, then)
+            } else {
+                withContext(Dispatchers.Main) { piper.play(wav, then) }
+            }
+        }
+    }
+
     private fun speakNow(text: String, armMic: Boolean = false) {
+        _state.update { it.copy(speakingItemId = null) }
         if (!_state.value.ttsEnabled) {
             if (armMic) _state.update { it.copy(listenArmed = true) }
             return
         }
-        tts.speak(text) {
+        speakOut(text) {
             if (armMic) _state.update { it.copy(listenArmed = true) }
         }
     }
     fun openSettings() {
-        _state.update { it.copy(screen = Screen.Settings, updateError = null) }
+        tts.ensure()
+        _state.update {
+            it.copy(
+                screen = Screen.Settings,
+                updateError = null,
+                ttsVoices = tts.listVoices(),
+            )
+        }
         checkAppUpdate()
     }
     fun closeSettings() {
@@ -410,7 +589,11 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     }
     fun onQuery(v: String) = _state.update { it.copy(sessionQuery = v) }
     fun onFilter(f: Filter) = _state.update { it.copy(filter = f) }
-    fun onTab(t: SessionTab) = _state.update { it.copy(tab = t) }
+    fun onTab(t: SessionTab) {
+        _state.update { it.copy(tab = t) }
+        if (t == SessionTab.Plan) refreshPlan()
+        if (t == SessionTab.Artifacts) refreshArtifacts()
+    }
     fun startScan() = _state.update { it.copy(screen = Screen.Scan, error = null) }
 
     fun cancelScan() = _state.update { it.copy(screen = Screen.Pairing) }
@@ -489,11 +672,11 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             val s = _state.value
             val fromBridge = if (s.bridgeUrl.isNotBlank() && s.bridgeToken.isNotBlank()) {
                 runCatching {
-                    val ok = bridge.health(s.bridgeUrl)
-                    _state.update { it.copy(bridgeOk = ok) }
-                    if (ok) bridge.sessions(s.bridgeUrl, s.bridgeToken) else emptyList()
+                    val h = bridge.healthInfo(s.bridgeUrl)
+                    applyHealth(h)
+                    if (h.ok) bridge.sessions(s.bridgeUrl, s.bridgeToken) else emptyList()
                 }.getOrElse {
-                    _state.update { st -> st.copy(bridgeOk = false) }
+                    _state.update { st -> st.copy(bridgeOk = false, whisperAvailable = false) }
                     emptyList()
                 }
             } else {
@@ -591,7 +774,9 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             bindWorkstreamAcp(id, acp)
             val jsonlAt = replayLatestPage(acp)
             if (jsonlAt != null) cursorByAcp[acp] = jsonlAt
+            val resumeErr = resumeAcp(acp, cwd)
             finishReplay(followFrom = jsonlAt?.after, historyStart = jsonlAt?.start)
+            if (resumeErr != null) system("resume: $resumeErr")
         }
     }
 
@@ -811,9 +996,11 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 }
                 return
             }
-            val ok = runCatching { bridge.health(s.bridgeUrl) }.getOrDefault(false)
-            _state.update { it.copy(bridgeOk = ok) }
-            if (!ok) {
+            val h = runCatching { bridge.healthInfo(s.bridgeUrl) }.getOrDefault(
+                dev.grokback.app.acp.BridgeClient.Health(false),
+            )
+            applyHealth(h)
+            if (!h.ok) {
                 val last = store.lastSessionId
                 if (last.isNotBlank()) attachLoad(last, cwd, "home")
                 else attachNew(cwd.ifBlank { System.getProperty("user.home") ?: "/" })
@@ -903,12 +1090,14 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             val jsonlAt = replayLatestPage(id)
             ensureConnected()
             val cwdAbs = cwd.ifBlank { s.cwd }
-            if (jsonlAt != null) {
-                runCatching { client.resumeSession(id, cwdAbs) }
-            } else {
-                client.loadSession(id, cwdAbs)
+            // Always resume. session/load streams the whole transcript over
+            // ACP (home's updates.jsonl is 100MB+) and freezes the first frame.
+            val resumeErr = resumeAcp(id, cwdAbs)
+            if (resumeErr != null && jsonlAt == null) {
+                runCatching { client.loadSession(id, cwdAbs) }
             }
             finishReplay(followFrom = jsonlAt?.after, historyStart = jsonlAt?.start)
+            if (resumeErr != null) system("resume: $resumeErr")
         } catch (e: Exception) {
             replaying = false
             synchronized(replayGate) { replayItems.clear() }
@@ -951,7 +1140,9 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 tab = SessionTab.Transcript,
                 artifacts = emptyList(),
                 preview = null,
-                planText = "",
+                planTodos = emptyList(),
+                planMd = "",
+                planMode = "",
                 items = when {
                     replaying -> emptyList()
                     it.sessionId == id -> it.items
@@ -1167,8 +1358,9 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             _state.update { it.copy(composer = "", error = "offline · queued one prompt") }
             return
         }
-        listenAfterTurn = voiceTouched
+        listenAfterTurn = voiceTouched && store.listenAfterSpeak
         voiceTouched = false
+        noteSpeechLocale(text)
         dispatchPrompt(sessionId, text)
     }
 
@@ -1259,13 +1451,33 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                     "[Grokback] Prefer MCP server(s): ${pins.joinToString(", ")}. Use those tools if they help this turn. If a named server is disabled on the host, say so instead of inventing tools."
                 }
                 val extraText = listOf(hint, text, pack.notes).filter { it.isNotBlank() }.joinToString("\n\n")
-                client.prompt(sessionId, extraText, extraBlocks = pack.blocks)
+                try {
+                    client.prompt(sessionId, extraText, extraBlocks = pack.blocks)
+                } catch (e: AcpException) {
+                    if (!e.unknownSession) throw e
+                    val cwd = _state.value.cwd
+                    val again = resumeAcp(sessionId, cwd)
+                    if (again != null) throw e
+                    client.prompt(sessionId, extraText, extraBlocks = pack.blocks)
+                }
             } catch (e: Exception) {
                 val msg = e.message ?: "prompt failed"
                 if (!isNoiseDisconnect(msg)) system(msg)
                 _state.update { it.copy(status = SessionStatus.Idle) }
                 markActivity(TurnActivity.Idle)
             }
+        }
+    }
+
+    /** `session/resume` so the id is resident. Null on success. */
+    private suspend fun resumeAcp(sessionId: String, cwd: String): String? {
+        if (sessionId.isBlank()) return "no session"
+        return try {
+            ensureConnected()
+            client.resumeSession(sessionId, cwd.ifBlank { _state.value.cwd })
+            null
+        } catch (e: Exception) {
+            e.message ?: "resume failed"
         }
     }
 
@@ -1401,11 +1613,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     fun decidePermission(optionId: String?) {
         val pending = _state.value.pending ?: return
-        val id: JsonElement = try {
-            kotlinx.serialization.json.Json.parseToJsonElement(pending.requestId)
-        } catch (_: Exception) {
-            JsonPrimitive(pending.requestId)
-        }
+        val id = rpcId(pending.requestId)
         client.respondPermission(id, optionId)
         _state.update {
             it.copy(
@@ -1419,11 +1627,64 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    fun decidePlan(outcome: String) {
+        val pending = _state.value.pendingPlan ?: return
+        val result = when (outcome) {
+            "approved" -> ExtMethodParse.approved()
+            "abandoned" -> ExtMethodParse.abandoned()
+            else -> {
+                val feedback = _state.value.composer.trim()
+                ExtMethodParse.planCancelled(feedback)
+            }
+        }
+        client.respondExt(rpcId(pending.requestId), result)
+        _state.update {
+            it.copy(
+                pendingPlan = null,
+                composer = if (outcome == "changes") "" else it.composer,
+            )
+        }
+    }
+
+    fun answerQuestion(label: String) {
+        val q = _state.value.pendingQuestion ?: return
+        val cur = q.current ?: return
+        val nextAnswers = q.answers + (cur.question to listOf(label))
+        val nextIndex = q.index + 1
+        if (nextIndex < q.questions.size) {
+            _state.update {
+                it.copy(pendingQuestion = q.copy(index = nextIndex, answers = nextAnswers))
+            }
+            return
+        }
+        client.respondExt(rpcId(q.requestId), ExtMethodParse.questionAccepted(nextAnswers))
+        _state.update { it.copy(pendingQuestion = null) }
+    }
+
+    fun cancelQuestion() {
+        val q = _state.value.pendingQuestion ?: return
+        client.respondExt(rpcId(q.requestId), ExtMethodParse.questionCancelled())
+        _state.update { it.copy(pendingQuestion = null) }
+    }
+
+    private fun rpcId(raw: String): JsonElement = try {
+        kotlinx.serialization.json.Json.parseToJsonElement(raw)
+    } catch (_: Exception) {
+        JsonPrimitive(raw)
+    }
+
+    private fun planPreview(text: String?): String {
+        val t = text?.trim().orEmpty()
+        if (t.isEmpty()) return "(no plan.md body)"
+        return t.lineSequence().take(12).joinToString("\n").take(800)
+    }
+
     fun onVoiceFinal(text: String, isFinal: Boolean = false) {
+        if (isFinal) noteSpeechLocale(text)
         val pending = _state.value.pending
         if (pending != null && isFinal) {
             when (text.trim().lowercase()) {
-                "approve", "allow" -> {
+                "approve", "allow", "yes", "да", "одобрить", "разрешить" -> {
                     val allow = pending.options.firstOrNull {
                         it.kind.contains("allow_once") || it.optionId == "allow-once"
                     }
@@ -1432,14 +1693,14 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                         return
                     }
                 }
-                "deny", "no" -> {
+                "deny", "no", "нет", "отклонить" -> {
                     val deny = pending.options.firstOrNull {
                         it.kind.contains("reject") || it.optionId.contains("reject")
                     }
                     decidePermission(deny?.optionId)
                     return
                 }
-                "cancel" -> {
+                "cancel", "отмена", "стоп" -> {
                     cancelTurn()
                     return
                 }
@@ -1490,6 +1751,73 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     fun closePreview() = _state.update { it.copy(preview = null) }
 
+    fun saveArtifact(a: Artifact) {
+        viewModelScope.launch {
+            val got = pullArtifact(a, "saving") ?: return@launch
+            val result = withContext(Dispatchers.IO) {
+                ArtifactSave.saveToDownloads(appCtx, got.first, got.second, got.third)
+            }
+            noticeSave(result.message, result.uri, got.second)
+        }
+    }
+
+    fun shareArtifact(a: Artifact) {
+        viewModelScope.launch {
+            val got = pullArtifact(a, "sharing") ?: return@launch
+            val result = ArtifactSave.share(appCtx, got.first, got.second, got.third)
+            noticeSave(result.message, result.uri, got.second)
+        }
+    }
+
+    fun openSavedArtifact() {
+        val s = _state.value
+        val uri = s.artifactSaveUri?.let { android.net.Uri.parse(it) } ?: return
+        val mime = s.artifactSaveMime.orEmpty()
+        runCatching { ArtifactSave.open(appCtx, uri, mime) }
+    }
+
+    private fun noticeSave(message: String, uri: android.net.Uri?, mime: String) {
+        _state.update {
+            it.copy(
+                artifactBusyPath = null,
+                artifactSaveNotice = message,
+                artifactSaveUri = uri?.toString(),
+                artifactSaveMime = mime,
+            )
+        }
+    }
+
+    private suspend fun pullArtifact(
+        a: Artifact,
+        verb: String,
+    ): Triple<String, String, ByteArray>? {
+        val s = _state.value
+        if (s.bridgeUrl.isBlank() || s.bridgeToken.isBlank()) {
+            _state.update { it.copy(artifactSaveNotice = "needs bridge to fetch") }
+            return null
+        }
+        _state.update {
+            it.copy(
+                artifactBusyPath = a.path,
+                artifactSaveNotice = "$verb  ${a.title}…",
+            )
+        }
+        val got = runCatching {
+            bridge.artifactBytes(s.bridgeUrl, s.bridgeToken, a.path)
+        }.getOrNull()
+        if (got == null) {
+            _state.update {
+                it.copy(
+                    artifactBusyPath = null,
+                    artifactSaveNotice = "$verb failed · ${a.title}",
+                )
+            }
+            return null
+        }
+        val name = ArtifactIndex.downloadName(a.path, a.title)
+        return Triple(name, got.first, got.second)
+    }
+
     private fun previewHtml(mime: String, bytes: ByteArray, path: String): String {
         val m = mime.lowercase()
         return when {
@@ -1504,7 +1832,8 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                     .replace("<", "&lt;")
                 "<pre style=\"white-space:pre-wrap;font:13px monospace\">$text</pre>"
             }
-            m.contains("pdf") -> "<pre>PDF — use overflow / host browser\n$path</pre>"
+            m.contains("pdf") ->
+                "<pre style=\"white-space:pre-wrap;font:13px monospace\">PDF  ·  no in-app viewer yet\nuse save to put it in Downloads/Grokback\nor share to open in a PDF app\n\n$path</pre>"
             else -> "<pre>no in-app viewer for $mime\n$path</pre>"
         }
     }
@@ -1514,9 +1843,8 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             val s = _state.value
             val sid = s.sessionId ?: return@launch
             if (s.bridgeUrl.isBlank() || s.bridgeToken.isBlank()) return@launch
-            val project = s.cwd.trimEnd('/').substringAfterLast('/').ifBlank { null }
             val remote = runCatching {
-                bridge.artifacts(s.bridgeUrl, s.bridgeToken, sid, project)
+                bridge.artifacts(s.bridgeUrl, s.bridgeToken, sid)
             }.getOrDefault(emptyList())
             val mapped = remote.mapNotNull { o ->
                 val path = o["path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
@@ -1574,7 +1902,39 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                     _state.update {
                         it.copy(status = SessionStatus.AwaitingPermission, pending = perm)
                     }
-                    speakNow(dev.grokback.app.voice.SpeakLine.forPermission(name), armMic = true)
+                    speakNow(
+                        dev.grokback.app.voice.SpeakLine.forPermission(name),
+                        armMic = store.listenAfterSpeak,
+                    )
+                }
+            }
+            is AcpEvent.PlanApprovalRequest -> {
+                val row = PendingPlanApproval(
+                    requestId = ev.requestId.toString(),
+                    sessionId = ev.sessionId,
+                    toolCallId = ev.toolCallId,
+                    preview = planPreview(ev.planContent),
+                )
+                val focused = ev.sessionId.isBlank() || ev.sessionId == _state.value.sessionId
+                if (focused) {
+                    _state.update { it.copy(pendingPlan = row) }
+                    KeepAliveService.start(
+                        appCtx,
+                        "Plan approval",
+                        acpSessionId = ev.sessionId.ifBlank { null },
+                        high = true,
+                    )
+                }
+            }
+            is AcpEvent.UserQuestionRequest -> {
+                val row = PendingUserQuestion(
+                    requestId = ev.requestId.toString(),
+                    sessionId = ev.sessionId,
+                    questions = ev.questions,
+                )
+                val focused = ev.sessionId.isBlank() || ev.sessionId == _state.value.sessionId
+                if (focused) {
+                    _state.update { it.copy(pendingQuestion = row) }
                 }
             }
             is AcpEvent.PromptFinished -> {
@@ -1617,6 +1977,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 speakNow(line, armMic = arm)
             }
             is AcpEvent.Disconnected -> {
+                _state.update { it.copy(pendingPlan = null, pendingQuestion = null) }
                 if (!isNoiseDisconnect(ev.reason)) {
                     system("disconnected: ${ev.reason}")
                 }
@@ -1751,14 +2112,8 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             "plan" -> {
-                val entries = update["entries"] as? JsonArray
-                val text = entries?.joinToString("\n") { el ->
-                    val o = el as? JsonObject ?: return@joinToString el.toString()
-                    val st = o.str("status") ?: ""
-                    val content = o.str("content") ?: o.str("title") ?: ""
-                    "- [$st] $content"
-                } ?: update.toString()
-                _state.update { it.copy(planText = text) }
+                val todos = PlanParse.todosFromUpdate(update)
+                _state.update { it.copy(planTodos = todos) }
             }
             "turn_completed" -> {
                 flushBuffers()
@@ -1989,7 +2344,31 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             startFollow(sid, followFrom)
         }
         refreshArtifacts()
+        refreshPlan()
         flushQueue()
+    }
+
+    private fun refreshPlan() {
+        val s = _state.value
+        val id = s.sessionId ?: return
+        if (s.bridgeUrl.isBlank() || s.bridgeToken.isBlank()) return
+        viewModelScope.launch {
+            val snap = runCatching {
+                bridge.sessionPlan(s.bridgeUrl, s.bridgeToken, id)
+            }.getOrNull() ?: return@launch
+            if (_state.value.sessionId != id) return@launch
+            applyPlanSnapshot(snap)
+        }
+    }
+
+    private fun applyPlanSnapshot(snap: PlanSnapshot) {
+        _state.update {
+            it.copy(
+                planTodos = snap.todos.ifEmpty { it.planTodos },
+                planMd = snap.planMd.ifBlank { it.planMd },
+                planMode = snap.planMode.ifBlank { it.planMode },
+            )
+        }
     }
 
     private data class JsonlCursor(val start: Long, val after: Long)
@@ -2000,8 +2379,10 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         val batch = runCatching {
             bridge.tailUpdates(s.bridgeUrl, s.bridgeToken, id, tail = 400_000L)
         }.getOrNull() ?: return null
-        for (params in batch.events) {
-            ingestJsonl(id, params)
+        withContext(Dispatchers.Default) {
+            for (params in batch.events) {
+                ingestJsonl(id, params)
+            }
         }
         return JsonlCursor(start = batch.start, after = batch.after)
     }
@@ -2150,6 +2531,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun noteTokens(update: JsonObject) {
+        if (replaying) return
         val meta = update["_meta"] as? JsonObject
         val used = meta?.long("totalTokens") ?: update.long("totalTokens")
         val out = meta?.long("outputTokens") ?: update.long("outputTokens")
@@ -2300,6 +2682,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         reconnectJob?.cancel()
         followJob?.cancel()
         KeepAliveService.stop(appCtx)
+        piper.stop()
         tts.shutdown()
         client.disconnect("cleared")
         super.onCleared()

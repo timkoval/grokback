@@ -72,6 +72,24 @@ data class PermissionChoice(
     val kind: String,
 )
 
+data class PendingPlanApproval(
+    val requestId: String,
+    val sessionId: String,
+    val toolCallId: String,
+    val preview: String,
+)
+
+data class PendingUserQuestion(
+    val requestId: String,
+    val sessionId: String,
+    val questions: List<dev.grokback.app.acp.AskUserQ>,
+    val index: Int = 0,
+    val answers: Map<String, List<String>> = emptyMap(),
+) {
+    val current: dev.grokback.app.acp.AskUserQ?
+        get() = questions.getOrNull(index)
+}
+
 data class TranscriptItem(
     val id: String,
     val sessionId: String,
@@ -124,6 +142,11 @@ data class SlashCommand(
     val source: String,
     val description: String,
 )
+
+/** Phone live-chip cap. Must match bridge `DEFAULT_CAP`. */
+object WorkstreamCap {
+    const val LIVE = 8
+}
 
 enum class SessionTab {
     Transcript,

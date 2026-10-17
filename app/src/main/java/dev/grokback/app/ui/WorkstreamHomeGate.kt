@@ -29,23 +29,21 @@ fun WorkstreamHomeGate(
     ) {
         Text(
             if (connecting) "opening home…" else (error ?: "home"),
-            color = if (error != null && !connecting) Amber else FgDim,
+            color = if (error != null && !connecting) Amber else Fg,
             fontFamily = FontFamily.Monospace,
             fontSize = 14.sp,
         )
-        if (!connecting) {
-            TextButton(onClick = onRetry) {
-                Text("retry", color = Green, fontFamily = FontFamily.Monospace)
-            }
-            TextButton(onClick = onPairing) {
-                Text("pairing / scan QR", color = Green, fontFamily = FontFamily.Monospace)
-            }
-            TextButton(onClick = onSettings) {
-                Text("settings", color = FgDim, fontFamily = FontFamily.Monospace)
-            }
-            TextButton(onClick = onArchives) {
-                Text("archives", color = FgDim, fontFamily = FontFamily.Monospace)
-            }
+        TextButton(onClick = onRetry) {
+            Text("retry", color = Green, fontFamily = FontFamily.Monospace)
+        }
+        TextButton(onClick = onPairing) {
+            Text("pairing / scan QR", color = Green, fontFamily = FontFamily.Monospace)
+        }
+        TextButton(onClick = onSettings) {
+            Text("settings", color = FgDim, fontFamily = FontFamily.Monospace)
+        }
+        TextButton(onClick = onArchives) {
+            Text("archives", color = FgDim, fontFamily = FontFamily.Monospace)
         }
     }
 }

@@ -24,13 +24,13 @@ Hardware (KiCad), plots, docs, and builds are folders under the artifact index, 
 2. Show **all** relevant Grok sessions on that host (active + recent), not just one attached PTY.
 3. Feel closer to the Grok Build TUI than to a consumer chat app, while remaining genuinely mobile-native (touch, voice, notifications, reconnect).
 4. Keep the **forked Grok Build agent** as the source of truth. The phone is a client. Custom *agent/shell* behavior (tools, skills, hooks, shell slash commands) must work as-is. Custom *pager-only* TUI commands will not appear unless we re-expose them.
-5. Support an in-app **artifact console**: the bridge indexes `~/agent-artifacts/local/artifacts/<kind>/` and the phone opens files by MIME (HTML, SVG, images, markdown; PDF later). KiCad is one `kind`, not the product.
+5. Support an in-app **artifact console**: the bridge indexes `~/agent-artifacts/local/artifacts/<kind>/` and the phone opens files by MIME (HTML, SVG, images, markdown). Any listed file can be **saved to the phone** (Downloads/Grokback) or shared. In-app PDF viewer is later; download is the v1 path. KiCad is one `kind`, not the product.
 6. Pairing must be intentional and scoped. A phone must not become a full shell on the host by default.
 
 ## 2. Non-goals (v1)
 
 - Running the Grok Build agent *on* the phone.
-- Replacing the desktop TUI.
+- Replacing the Grok Build **pager** (`xai-grok-pager`). A sibling Grokback desktop TUI (ratatui, same ACP + bridge) is specified in §7.7.
 - Multi-user / team cloud product.
 - Full VT100 / PTY emulation as the default UI (optional later “raw terminal” pane).
 - Official xAI branding or claiming affiliation.
@@ -55,9 +55,9 @@ Hardware (KiCad), plots, docs, and builds are folders under the artifact index, 
 
 ```
 ┌─────────────────────────────────────────────┐
-│ Android: Grokback                         │
-│  Compose UI  │ ACP client  │ pairing store  │
-└──────────────────────┬──────────────────────┘
+│ Grokback client (Android Compose or tui/)   │
+│  ACP client  │ pairing store / tui.toml     │
+└──────────────────┬──────────────────────┘
                        │ WSS / WS (ACP JSON-RPC)
                        │ optional Tailscale / tunnel
 ┌──────────────────────▼──────────────────────┐
@@ -202,9 +202,10 @@ Layout top → bottom:
 Tabs or pager on this screen (secondary):
 
 - **Transcript** (default)
-- **Artifacts** (HTML and other generated files)
 - **Plan** (if session has an ACP plan update)
 - **Info** (session id, cwd, model, permission mode)
+
+**Artifacts** is host-global chrome, not a session tab. Open it from the status bar (`art`, next to `set` / `list`). Tap `art` again to return to the transcript.
 
 ### 7.4 Command palette
 
@@ -231,7 +232,7 @@ Never auto-approve in the client unless the user set a client-side policy *and* 
 
 ### 7.6 Artifacts
 
-The phone is a **MIME viewer**, not a CAD tool. Group the list by **kind** (first path segment under the index root), not by file extension.
+The phone is a **MIME viewer**, not a CAD tool. Open the console from the session status bar (`art`, beside `set` / `list`). Group the list by **kind** (first path segment under the index root), not by file extension.
 
 Default kinds (create empty dirs on the host if missing):
 
@@ -250,14 +251,27 @@ Preview by MIME:
 | `image/svg+xml` | WebView or `<img>` |
 | `image/png` `image/jpeg` `image/gif` `image/webp` | image |
 | `text/markdown` `text/plain` | `<pre>` |
-| `application/pdf` | later; overflow “open in browser” is enough in v1.1 |
+| `application/pdf` | no in-app viewer yet; **save** to `Downloads/Grokback` or **share** / open in a PDF app |
 
 Rules:
 
 - JS allowed only for the local artifact origin
 - No `file://` across the disk — `GET /v1/artifacts/{urlencoded-path}` with the pairing token
 - Unknown MIME: show path + mime, do not crash
-- Open-in-browser overflow action
+- Save / share on every artifact (list row + preview). Save writes `Downloads/Grokback/<filename>` via MediaStore; share uses FileProvider. Tap the status line to open the saved file.
+
+### 7.7 Desktop TUI
+
+Crate `scrollback/tui`, binary **`grokback`**. Same ACP WebSocket + grokback-bridge HTTP as the phone. Same screens, chrome, and GrokNight palette. Not a fork of `xai-grok-pager`.
+
+- Loopback auto-pair from `~/.grok/bridge.token` + `GROK_AGENT_SECRET` (or bridge TOML). Remote: paste the same QR JSON the phone scans.
+- Always send `X-Grokback-Surface: desktop` (live cap 16).
+- `clientInfo.name = grokback-tui`.
+- Composer is modal (`i` insert, `Esc` normal) so status-bar keys do not type into the prompt.
+- Voice: host Whisper (`arecord` → `/v1/speech/transcribe`) and host Piper (`/v1/speech/speak` → `aplay`). Same Settings labels as the phone (speak, listen after speak, host whisper, host piper). `v` listen, `V` speak last. Artifacts: text in-pane; `w` saves to `~/Downloads/Grokback`; other MIME via `xdg-open`.
+- Do not restart `grok-agent.service` to ship the TUI. The bridge binary path stays `bridge/target/release/` (TUI is a separate crate, not a Cargo workspace member that would move the bridge artifact).
+
+See `tui/PARITY.md` and `tui/README.md`.
 
 ---
 
@@ -323,7 +337,7 @@ GET  /v1/sessions                 # disk + live merge
 POST /v1/sessions                 # { cwd } → ensure agent + session/new
 POST /v1/sessions/{id}/attach    # returns { wsUrl, secret } or multiplexes ACP
 GET  /v1/sessions/{id}
-GET  /v1/artifacts?session=…     # flat file list (each row has kind, relative, mime)
+GET  /v1/artifacts?session=…     # host-global flat list (kind, relative, mime); not cwd-scoped
 GET  /v1/artifacts/index         # { root, kinds: [{name, count}], files: [...] }
 GET  /v1/artifacts/{id}          # file bytes (path urlencoded; must be under the index root)
 GET  /v1/pairing/qr
@@ -356,6 +370,8 @@ Discovery algorithm:
 Do not upload session transcripts off-box.
 
 ### Artifact index (domain-agnostic)
+
+The index is **host-global**, not per workstream or session cwd. `docs/cv-lane1/` PDFs are visible from Home the same as from a project chip. Grouping is by kind folder (`kicad/`, `docs/`, …). Do not filter the list by cwd basename.
 
 Default root, if `GROKBACK_ARTIFACTS_ROOT` / `artifacts_root` is unset:
 
@@ -477,7 +493,7 @@ Persistence: session list cache + last transcript window (e.g. 2k items) so rota
 ### v1.1
 
 - Host bridge with full session merge
-- Artifact tab grouped by kind; preview by MIME (HTML/SVG/image/markdown)
+- Artifacts from the status bar (`art`), host-global, grouped by kind; preview by MIME (HTML/SVG/image/markdown); save/share to the phone
 - Command palette from AvailableCommand
 - Multi-host
 - Permission notifications

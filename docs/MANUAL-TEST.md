@@ -20,7 +20,7 @@ grok agent serve --bind 0.0.0.0:2419 --secret "$GROK_AGENT_SECRET"
 8. Type `/` and pick a palette command.
 9. Background the app; confirm the foreground notification; reopen and confirm reattach.
 10. Optional: run `grokback-bridge`, pair with bridge URL+token, confirm session list from `~/.grok/sessions`.
-11. Open Artifacts tab: files under `~/agent-artifacts/local/artifacts/kicad/` (or plots/docs/builds) grouped by kind, preview by MIME.
+11. From a session, tap **art** in the status bar (next to **set** / **list**) — not a transcript/plan/info tab. The full host index is listed, grouped by kind, from any workstream. `docs/cv-lane1/*.pdf` must be visible. Preview by MIME. Tap **save** on a PDF and confirm it appears in `Downloads/Grokback`; **share** opens the system sheet. Tap **art** again to return to the transcript.
 12. Optional self-update: host a newer `versionCode` APK with `grokback-bridge --apk …`, open settings, install. Pairing must survive.
 
 ## Fail if

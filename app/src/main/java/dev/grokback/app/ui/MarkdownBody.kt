@@ -1,7 +1,6 @@
 package dev.grokback.app.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,13 +11,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -84,40 +84,44 @@ fun MarkdownBody(
     bridgeToken: String = "",
 ) {
     val segs = remember(source) { flattenMarkdown(source) }
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        for (seg in segs) {
-            when (seg) {
-                is MdSeg.Run -> {
-                    val fg = when {
-                        seg.kind == RunKind.Quote -> MdQuote
-                        seg.kind != RunKind.Heading -> color
-                        seg.heading <= 1 -> MdH1
-                        seg.heading == 2 -> MdH2
-                        seg.heading == 3 -> MdH3
-                        else -> FgDim
+    SelectionContainer {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            for (seg in segs) {
+                when (seg) {
+                    is MdSeg.Run -> {
+                        val fg = when {
+                            seg.kind == RunKind.Quote -> MdQuote
+                            seg.kind != RunKind.Heading -> color
+                            seg.heading <= 1 -> MdH1
+                            seg.heading == 2 -> MdH2
+                            seg.heading == 3 -> MdH3
+                            else -> FgDim
+                        }
+                        Text(
+                            seg.text,
+                            color = fg,
+                            fontFamily = Prose,
+                            fontWeight = if (seg.kind == RunKind.Heading) FontWeight.Bold else FontWeight.Normal,
+                            fontSize = fontSp.sp,
+                            lineHeight = (fontSp * 1.25f).sp,
+                        )
                     }
-                    Text(
-                        seg.text,
-                        color = fg,
-                        fontFamily = Prose,
-                        fontWeight = if (seg.kind == RunKind.Heading) FontWeight.Bold else FontWeight.Normal,
-                        fontSize = fontSp.sp,
-                        lineHeight = (fontSp * 1.25f).sp,
+                    is MdSeg.Code -> CodeFence(seg.info, seg.body, fontSp)
+                    is MdSeg.Img -> DisableSelection {
+                        HostImage(seg.src, seg.alt, bridgeUrl, bridgeToken)
+                    }
+                    is MdSeg.Table -> NativeTable(seg.headers, seg.rows, fontSp)
+                    MdSeg.Rule -> Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp)
+                            .background(Line)
+                            .padding(top = 1.dp),
                     )
                 }
-                is MdSeg.Code -> CodeFence(seg.info, seg.body, fontSp)
-                is MdSeg.Img -> HostImage(seg.src, seg.alt, bridgeUrl, bridgeToken)
-                is MdSeg.Table -> NativeTable(seg.headers, seg.rows, fontSp)
-                MdSeg.Rule -> Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 8.dp)
-                        .background(Line)
-                        .padding(top = 1.dp),
-                )
             }
         }
     }
@@ -326,7 +330,6 @@ private fun collectRows(section: Node): List<List<String>> {
 private fun NativeTable(headers: List<String>, rows: List<List<String>>, fontSp: Int) {
     val cols = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0)
     if (cols == 0) return
-    val clip = LocalClipboardManager.current
     val widths = remember(headers, rows, fontSp) {
         (0 until cols).map { c ->
             val longest = sequenceOf(headers.getOrElse(c) { "" }) +
@@ -342,11 +345,11 @@ private fun NativeTable(headers: List<String>, rows: List<List<String>>, fontSp:
             .background(BgRaised),
     ) {
         if (headers.isNotEmpty()) {
-            TableRowLine(headers, widths, fontSp, header = true, onCopy = { clip.setText(AnnotatedString(it)) })
+            TableRowLine(headers, widths, fontSp, header = true)
             HorizontalDivider(color = Line, thickness = 1.dp)
         }
         rows.forEachIndexed { i, row ->
-            TableRowLine(row, widths, fontSp, header = false, onCopy = { clip.setText(AnnotatedString(it)) })
+            TableRowLine(row, widths, fontSp, header = false)
             if (i != rows.lastIndex) HorizontalDivider(color = Line.copy(alpha = 0.55f), thickness = 1.dp)
         }
     }
@@ -358,7 +361,6 @@ private fun TableRowLine(
     widths: List<Dp>,
     fontSp: Int,
     header: Boolean,
-    onCopy: (String) -> Unit,
 ) {
     Row(Modifier.background(if (header) Line.copy(alpha = 0.22f) else Color.Transparent)) {
         cells.forEachIndexed { i, cell ->
@@ -373,7 +375,6 @@ private fun TableRowLine(
                 modifier = Modifier
                     .width(widths.getOrElse(i) { 88.dp })
                     .widthIn(min = 72.dp)
-                    .clickable(enabled = cell.isNotBlank()) { onCopy(cell) }
                     .padding(horizontal = 10.dp, vertical = 8.dp),
             )
         }

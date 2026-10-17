@@ -1,6 +1,7 @@
 package dev.grokback.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -27,6 +28,12 @@ fun SettingsScreen(
     state: UiState,
     onAutoScroll: (Boolean) -> Unit,
     onTts: (Boolean) -> Unit = {},
+    onTtsRate: () -> Unit = {},
+    onTtsVoice: () -> Unit = {},
+    onTtsPreview: () -> Unit = {},
+    onHostStt: (Boolean) -> Unit = {},
+    onHostPiper: (Boolean) -> Unit = {},
+    onListenAfterSpeak: (Boolean) -> Unit = {},
     onWorkstreamsHome: (Boolean) -> Unit = {},
     onCheckUpdate: () -> Unit,
     onInstallUpdate: (Context) -> Unit,
@@ -121,7 +128,108 @@ fun SettingsScreen(
                     fontSize = 14.sp,
                 )
                 Text(
-                    "on-device voice for done, approval, short replies. type still works.",
+                    "auto: first sentences of a reply, approval. tap read for the full message. works if this is off.",
+                    color = FgDim,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Checkbox(
+                checked = state.listenAfterSpeak,
+                onCheckedChange = onListenAfterSpeak,
+                colors = CheckboxDefaults.colors(checkedColor = Green, uncheckedColor = FgDim),
+            )
+            Column(modifier = Modifier.padding(start = 4.dp)) {
+                Text(
+                    "listen after speak",
+                    color = Fg,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp,
+                )
+                Text(
+                    "after a voice reply (or an approval prompt) is read, arm the mic. uncheck and tap mic yourself.",
+                    color = FgDim,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                )
+            }
+        }
+        CycleRow(
+            label = "rate",
+            value = dev.grokback.app.voice.SpeakLine.rateLabel(state.ttsRate),
+            hint = "slow / normal / fast. tap to cycle.",
+            onCycle = onTtsRate,
+        )
+        if (!(state.hostPiper && state.piperAvailable)) {
+            CycleRow(
+                label = "voice",
+                value = state.ttsVoices.find { it.name == state.ttsVoice }?.label ?: "system",
+                hint = "on-device android voices. tap to cycle. test speaks a sample.",
+                onCycle = onTtsVoice,
+            )
+        }
+        Text(
+            "test",
+            color = Green,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 13.sp,
+            modifier = Modifier.clickable(onClick = onTtsPreview).padding(vertical = 2.dp),
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Checkbox(
+                checked = state.hostStt,
+                onCheckedChange = onHostStt,
+                colors = CheckboxDefaults.colors(checkedColor = Green, uncheckedColor = FgDim),
+            )
+            Column(modifier = Modifier.padding(start = 4.dp)) {
+                Text(
+                    "host whisper",
+                    color = Fg,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp,
+                )
+                Text(
+                    if (state.whisperAvailable) {
+                        "mic records on the phone, ${state.whisperModel.ifBlank { "ggml-small" }} transcribes on the host. tap mic to start, tap again to send. uncheck for android speech."
+                    } else {
+                        "host has no whisper model yet. mic uses android speech. pair the bridge after installing ggml-base."
+                    },
+                    color = FgDim,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Checkbox(
+                checked = state.hostPiper,
+                onCheckedChange = onHostPiper,
+                colors = CheckboxDefaults.colors(checkedColor = Green, uncheckedColor = FgDim),
+            )
+            Column(modifier = Modifier.padding(start = 4.dp)) {
+                Text(
+                    "host piper",
+                    color = Fg,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp,
+                )
+                Text(
+                    if (state.piperAvailable) {
+                        "speak and read use ${state.piperVoice.ifBlank { "piper" }} on the host. uncheck for android tts."
+                    } else {
+                        "host has no piper voices yet. speak uses android tts."
+                    },
                     color = FgDim,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
@@ -189,5 +297,24 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CycleRow(label: String, value: String, hint: String, onCycle: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onCycle)
+            .padding(vertical = 4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(label, color = Fg, fontFamily = FontFamily.Monospace, fontSize = 14.sp)
+            Text(value, color = Green, fontFamily = FontFamily.Monospace, fontSize = 14.sp)
+        }
+        Text(hint, color = FgDim, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
     }
 }

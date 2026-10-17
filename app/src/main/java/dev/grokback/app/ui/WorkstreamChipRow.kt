@@ -15,6 +15,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.grokback.app.data.SessionStatus
+import dev.grokback.app.data.WorkstreamCap
 import dev.grokback.app.data.WorkstreamRef
 
 @Composable
@@ -54,7 +55,7 @@ fun WorkstreamChipRow(
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
-        if (streams.size < 4) {
+        if (streams.size < WorkstreamCap.LIVE) {
             Text(
                 text = "+p",
                 color = Amber,

@@ -1,0 +1,30 @@
+[package]
+name = "grokback-tui"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Grokback desktop TUI — same ACP + bridge console as the Android client"
+repository = "https://github.com/timkoval/grokback"
+
+[[bin]]
+name = "grokback"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+dirs = "6"
+futures-util = "0.3"
+ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "signal", "time", "sync", "io-util", "process"] }
+tokio-tungstenite = { version = "0.26", features = ["connect", "rustls-tls-webpki-roots"] }
+toml = "0.8"
+unicode-width = "0.2"
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

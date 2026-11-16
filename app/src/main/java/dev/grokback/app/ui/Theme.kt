@@ -1,12 +1,21 @@
 package dev.grokback.app.ui
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /** GrokNight — same RGB as `xai-grok-pager-render` `Theme::groknight()`. */
@@ -58,5 +67,37 @@ fun GrokbackTheme(content: @Composable () -> Unit) {
             ),
         ),
         content = content,
+    )
+}
+
+/** Session chrome taps. Material TextButton is 48 dp and wraps the status line on ~400 dp. */
+@Composable
+fun CompactChrome(
+    minInteractive: Dp = 32.dp,
+    content: @Composable () -> Unit,
+) {
+    CompositionLocalProvider(
+        LocalMinimumInteractiveComponentSize provides minInteractive,
+        content = content,
+    )
+}
+
+@Composable
+fun ChromeTap(
+    label: String,
+    color: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        label,
+        color = color,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 12.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
     )
 }

@@ -13,8 +13,8 @@ android {
         applicationId = "dev.grokback.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 28
-        versionName = "0.8.17"
+        versionCode = 35
+        versionName = "0.8.24"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -74,6 +74,7 @@ dependencies {
     implementation("org.commonmark:commonmark-ext-gfm-strikethrough:0.24.0")
     implementation("org.commonmark:commonmark-ext-gfm-tables:0.24.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
+    implementation("androidx.window:window:1.4.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")

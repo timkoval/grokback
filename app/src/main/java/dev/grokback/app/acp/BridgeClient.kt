@@ -262,7 +262,7 @@ class BridgeClient(
                 if (!available) return@use HostAppRelease(available = false)
                 HostAppRelease(
                     available = true,
-                    versionCode = o["versionCode"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    versionCode = o.longish("versionCode"),
                     versionName = o.str("versionName").orEmpty(),
                     sha256 = o.str("sha256"),
                     size = o["size"]?.jsonPrimitive?.longOrNull ?: 0L,
@@ -629,6 +629,11 @@ class BridgeClient(
     }
 
     private fun JsonObject.str(k: String) = this[k]?.jsonPrimitive?.contentOrNull
+
+    private fun JsonObject.longish(k: String): Long {
+        val p = this[k]?.jsonPrimitive ?: return 0L
+        return p.longOrNull ?: p.contentOrNull?.toLongOrNull() ?: 0L
+    }
 
     companion object {
         private val JSON = "application/json; charset=utf-8".toMediaType()

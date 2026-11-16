@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -56,6 +57,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -109,6 +111,7 @@ fun SessionScreen(
     onBot: () -> Unit = {},
     onRoster: () -> Unit = {},
     onSettings: () -> Unit = {},
+    onInstallUpdate: (android.content.Context) -> Unit = {},
     onAttach: (android.net.Uri) -> Unit = {},
     onDropAttach: (String) -> Unit = {},
     onPinMcp: (String) -> Unit = {},
@@ -122,6 +125,8 @@ fun SessionScreen(
     onDecidePlan: (String) -> Unit = {},
     onAnswerQuestion: (String) -> Unit = {},
     onCancelQuestion: () -> Unit = {},
+    flexHingeTopPx: Int = 0,
+    flexHingeHeightPx: Int = 0,
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -195,50 +200,65 @@ fun SessionScreen(
             nextRoutineHint = state.nextRoutineHint,
             topic = state.topicLine,
         )
-        StatusBar(state, briefing.verb, onBack, onFont, onSlash, onOpenContext, onSettings, onTab)
-        if (state.updateReady) {
-            Text(
-                "update  ${state.hostApp?.versionName}  ·  settings",
-                color = Green,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onSettings)
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-            )
+        val flex = flexHingeHeightPx > 24 && flexHingeTopPx > 80
+        val density = LocalDensity.current
+        val topPane = if (flex) {
+            Modifier
+                .height(with(density) { flexHingeTopPx.toDp() })
+                .fillMaxWidth()
+        } else {
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
         }
-        BriefingStrip(briefing, onJump = onJumpBriefing)
-        if (state.homeMode == "workstreams") {
-            WorkstreamChipRow(
-                streams = state.workstreams.ifEmpty {
-                    listOfNotNull(
-                        state.focusedWorkstreamId?.let { id ->
-                            dev.grokback.app.data.WorkstreamRef(
-                                id = id,
-                                name = id,
-                                kind = dev.grokback.app.data.WorkstreamKind.Home,
-                                cwd = state.cwd,
-                                acpSessionId = state.sessionId,
-                                status = state.status,
-                                topicLabel = null,
-                                pendingPerm = state.pending != null,
-                                pendingSummary = null,
-                                model = state.model,
-                                parentId = null,
-                            )
-                        },
-                    )
-                },
-                focusedId = state.focusedWorkstreamId,
-                onFocus = onFocusWorkstream,
-                onParallel = onParallel,
-                onBot = onBot,
-                onRoster = onRoster,
-            )
-        }
-        if (state.tab != SessionTab.Artifacts) {
-            TabBar(state.tab, onTab)
+        Column(topPane) {
+        CompactChrome {
+            StatusBar(state, briefing.verb, onBack, onFont, onSlash, onOpenContext, onSettings, onTab, onInstallUpdate)
+            if (state.updateReady) {
+                val ctx = LocalContext.current
+                Text(
+                    "update  ${state.hostApp?.versionName}  ·  tap to install",
+                    color = Green,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = { onInstallUpdate(ctx) })
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                )
+            }
+            BriefingStrip(briefing, onJump = onJumpBriefing)
+            if (state.homeMode == "workstreams") {
+                WorkstreamChipRow(
+                    streams = state.workstreams.ifEmpty {
+                        listOfNotNull(
+                            state.focusedWorkstreamId?.let { id ->
+                                dev.grokback.app.data.WorkstreamRef(
+                                    id = id,
+                                    name = id,
+                                    kind = dev.grokback.app.data.WorkstreamKind.Home,
+                                    cwd = state.cwd,
+                                    acpSessionId = state.sessionId,
+                                    status = state.status,
+                                    topicLabel = null,
+                                    pendingPerm = state.pending != null,
+                                    pendingSummary = null,
+                                    model = state.model,
+                                    parentId = null,
+                                )
+                            },
+                        )
+                    },
+                    focusedId = state.focusedWorkstreamId,
+                    onFocus = onFocusWorkstream,
+                    onParallel = onParallel,
+                    onBot = onBot,
+                    onRoster = onRoster,
+                )
+            }
+            if (state.tab != SessionTab.Artifacts) {
+                TabBar(state.tab, onTab)
+            }
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (state.tab) {
@@ -253,7 +273,7 @@ fun SessionScreen(
                                 .fillMaxWidth()
                                 .background(BgRaised)
                                 .clickable(enabled = !state.loadingOlder, onClick = onLoadOlder)
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
                         )
                     }
                     LazyColumn(
@@ -333,6 +353,15 @@ fun SessionScreen(
                 )
             }
         }
+        }
+        if (flex) {
+            Spacer(
+                Modifier
+                    .fillMaxWidth()
+                    .height(with(density) { flexHingeHeightPx.toDp() })
+                    .background(ChromeBg),
+            )
+        }
         TurnStatusRow(
             activity = state.activity,
             toolTitle = state.activityTool,
@@ -400,6 +429,7 @@ private fun StatusBar(
     onOpenContext: () -> Unit,
     onSettings: () -> Unit = {},
     onTab: (SessionTab) -> Unit = {},
+    onInstallUpdate: (android.content.Context) -> Unit = {},
 ) {
     val spin = when {
         state.replaying -> "…"
@@ -421,9 +451,9 @@ private fun StatusBar(
             .fillMaxWidth()
             .background(ChromeBg)
             .border(1.dp, Line)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         val ctx = state.contextPct?.let { "${it.toInt()}%" } ?: ""
         Text(
@@ -431,6 +461,9 @@ private fun StatusBar(
             color = color,
             fontFamily = FontFamily.Monospace,
             fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            softWrap = false,
             modifier = Modifier.weight(1f),
         )
         ContextChip(
@@ -440,27 +473,27 @@ private fun StatusBar(
             onClick = onOpenContext,
             onCompact = { onSlash(SlashCommand("compact", "client", "send /compact to agent")) },
         )
-        TextButton(onClick = { onFont(-1) }) { Text("-", color = FgDim, fontFamily = FontFamily.Monospace) }
-        TextButton(onClick = { onFont(1) }) { Text("+", color = FgDim, fontFamily = FontFamily.Monospace) }
-        TextButton(
+        ChromeTap("-", FgDim, onClick = { onFont(-1) })
+        ChromeTap("+", FgDim, onClick = { onFont(1) })
+        ChromeTap(
+            "art",
+            if (state.tab == SessionTab.Artifacts) Green else FgDim,
             onClick = {
                 if (state.tab == SessionTab.Artifacts) onTab(SessionTab.Transcript)
                 else onTab(SessionTab.Artifacts)
             },
-        ) {
-            Text(
-                "art",
-                color = if (state.tab == SessionTab.Artifacts) Green else FgDim,
-                fontFamily = FontFamily.Monospace,
-            )
+        )
+        if (state.updateReady) {
+            val ctx = LocalContext.current
+            ChromeTap("upd", Amber, onClick = { onInstallUpdate(ctx) })
         }
-        TextButton(onClick = onSettings) { Text("set", color = FgDim, fontFamily = FontFamily.Monospace) }
-        TextButton(onClick = onDisconnect) { Text("list", color = FgDim, fontFamily = FontFamily.Monospace) }
+        ChromeTap("set", FgDim, onClick = onSettings)
+        ChromeTap("list", FgDim, onClick = onDisconnect)
     }
 }
 
 @Composable
-private fun TranscriptRow(
+internal fun TranscriptRow(
     item: TranscriptItem,
     fontSp: Int,
     bridgeUrl: String,
@@ -679,7 +712,7 @@ private fun SpeakerFrame(
 }
 
 @Composable
-private fun PlanApprovalBar(
+internal fun PlanApprovalBar(
     preview: String,
     onDecide: (String) -> Unit,
 ) {
@@ -714,7 +747,7 @@ private fun PlanApprovalBar(
 }
 
 @Composable
-private fun UserQuestionBar(
+internal fun UserQuestionBar(
     q: dev.grokback.app.data.PendingUserQuestion,
     onAnswer: (String) -> Unit,
     onCancel: () -> Unit,
@@ -763,7 +796,7 @@ private fun UserQuestionBar(
 }
 
 @Composable
-private fun PermissionBar(
+internal fun PermissionBar(
     toolName: String,
     summary: String,
     rawJson: String,
@@ -819,7 +852,7 @@ private fun PermBtn(label: String, color: androidx.compose.ui.graphics.Color, op
 }
 
 @Composable
-private fun Composer(
+internal fun Composer(
     value: String,
     running: Boolean,
     awaiting: Boolean,
@@ -838,6 +871,7 @@ private fun Composer(
     pinnedMcp: List<String> = emptyList(),
     onDropMcp: (String) -> Unit = {},
     onOpenMcp: () -> Unit = {},
+    compact: Boolean = false,
 ) {
     val context = LocalContext.current
     var listening by remember { mutableStateOf(false) }
@@ -1012,6 +1046,7 @@ private fun Composer(
             ?: when {
                 transcribing -> "transcribing…"
                 hostRecording -> "rec  ·  tap mic to send"
+                compact -> "mic or type"
                 else -> "❯  type  ·  /  ·  @"
             }
         val hintColor = if (micHint != null || hostRecording || transcribing) Amber else FgDim
@@ -1029,9 +1064,9 @@ private fun Composer(
                 .weight(1f)
                 .widthIn(min = 0.dp)
                 .background(Bg)
-                .padding(horizontal = 8.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = if (compact) 4.dp else 8.dp),
             minLines = 1,
-            maxLines = 6,
+            maxLines = if (compact) 3 else 6,
             decorationBox = { inner ->
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
                     if (value.isEmpty()) {
@@ -1050,13 +1085,15 @@ private fun Composer(
                 }
             },
         )
-        ComposerAction("@", if (pinnedMcp.isNotEmpty()) Green else FgDim, enabled = !running, onClick = onOpenMcp)
-        ComposerAction(
-            "att",
-            if (attachments.isNotEmpty()) Green else FgDim,
-            enabled = !running,
-            onClick = { pickFiles.launch("*/*") },
-        )
+        if (!compact) {
+            ComposerAction("@", if (pinnedMcp.isNotEmpty()) Green else FgDim, enabled = !running, onClick = onOpenMcp)
+            ComposerAction(
+                "att",
+                if (attachments.isNotEmpty()) Green else FgDim,
+                enabled = !running,
+                onClick = { pickFiles.launch("*/*") },
+            )
+        }
         ComposerAction(
             when {
                 transcribing -> "…"
@@ -1186,18 +1223,16 @@ private fun TabBar(tab: SessionTab, onTab: (SessionTab) -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .background(BgRaised)
-            .padding(horizontal = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 8.dp, vertical = 0.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         SessionTab.entries.filter { it != SessionTab.Artifacts }.forEach { t ->
-            TextButton(onClick = { onTab(t) }) {
-                Text(
-                    t.name.lowercase(),
-                    color = if (tab == t) Green else FgDim,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                )
-            }
+            ChromeTap(
+                t.name.lowercase(),
+                if (tab == t) Green else FgDim,
+                onClick = { onTab(t) },
+            )
         }
     }
 }

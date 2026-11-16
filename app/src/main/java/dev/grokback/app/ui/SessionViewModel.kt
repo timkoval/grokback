@@ -505,10 +505,25 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     fun checkAppUpdate() {
         val s = _state.value
-        if (s.bridgeUrl.isBlank() || s.bridgeToken.isBlank()) return
+        if (s.bridgeUrl.isBlank() || s.bridgeToken.isBlank()) {
+            _state.update { it.copy(updateError = "pair a bridge to check host apk") }
+            return
+        }
         viewModelScope.launch {
-            val rel = runCatching { bridge.appLatest(s.bridgeUrl, s.bridgeToken) }.getOrNull()
-            _state.update { it.copy(hostApp = rel) }
+            val rel = runCatching { bridge.appLatest(s.bridgeUrl, s.bridgeToken) }
+            _state.update {
+                rel.fold(
+                    onSuccess = { r ->
+                        it.copy(
+                            hostApp = r ?: it.hostApp,
+                            updateError = if (r == null) "host apk check failed" else null,
+                        )
+                    },
+                    onFailure = { e ->
+                        it.copy(updateError = e.message ?: "host apk check failed")
+                    },
+                )
+            }
         }
     }
 
@@ -1967,6 +1982,13 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 refreshContext()
                 val last = _state.value.items.asReversed().firstOrNull { it.kind == TranscriptKind.Assistant }
                 val body = (last?.payload as? TranscriptPayload.Text)?.text.orEmpty()
+                runCatching {
+                    dev.grokback.app.cover.LastReplyStore.publish(
+                        appCtx,
+                        _state.value.hostName.ifBlank { "grokback" },
+                        dev.grokback.app.voice.SpeakLine.forReadAloud(body).ifBlank { "done" },
+                    )
+                }
                 val line = if (wasRoutine) {
                     dev.grokback.app.voice.SpeakLine.forRoutine()
                 } else {

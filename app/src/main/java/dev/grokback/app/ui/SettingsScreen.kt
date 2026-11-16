@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -39,16 +41,15 @@ fun SettingsScreen(
     onInstallUpdate: (Context) -> Unit,
     onBack: () -> Unit,
 ) {
-    val ctx = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Bg)
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .background(Bg),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -57,6 +58,23 @@ fun SettingsScreen(
                 Text("back", color = FgDim, fontFamily = FontFamily.Monospace)
             }
         }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(BgRaised)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            AppUpdateBlock(state, onCheckUpdate, onInstallUpdate)
+        }
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
         Text(
             "session",
             color = FgDim,
@@ -236,65 +254,75 @@ fun SettingsScreen(
                 )
             }
         }
-        Text(
-            "app",
+        }
+    }
+}
+
+@Composable
+private fun AppUpdateBlock(
+    state: UiState,
+    onCheckUpdate: () -> Unit,
+    onInstallUpdate: (Context) -> Unit,
+) {
+    val ctx = LocalContext.current
+    val host = state.hostApp
+    Text(
+        "app",
+        color = FgDim,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 11.sp,
+    )
+    Text(
+        "installed  ${state.installedVersionName}  (${state.installedVersionCode})",
+        color = Fg,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 13.sp,
+    )
+    when {
+        host == null -> Text(
+            if (state.bridgeUrl.isBlank()) "pair a bridge to check host apk"
+            else "host apk  unknown  ·  tap check",
             color = FgDim,
             fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
+            fontSize = 12.sp,
         )
-        Text(
-            "installed  ${state.installedVersionName}  (${state.installedVersionCode})",
-            color = Fg,
+        !host.available -> Text(
+            "host has no apk  (bridge --apk)",
+            color = FgDim,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+        )
+        state.updateReady -> Text(
+            "host  ${host.versionName}  (${host.versionCode})",
+            color = Green,
             fontFamily = FontFamily.Monospace,
             fontSize = 13.sp,
         )
-        val host = state.hostApp
-        when {
-            host == null -> Text(
-                if (state.bridgeUrl.isBlank()) "pair a bridge to check host apk"
-                else "host apk  unknown",
-                color = FgDim,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-            )
-            !host.available -> Text(
-                "host has no apk  (bridge --apk)",
-                color = FgDim,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-            )
-            state.updateReady -> Text(
-                "host  ${host.versionName}  (${host.versionCode})",
-                color = Green,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 13.sp,
-            )
-            else -> Text(
-                "host  ${host.versionName}  (${host.versionCode})  ·  up to date",
-                color = FgDim,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 13.sp,
-            )
+        else -> Text(
+            "host  ${host.versionName}  (${host.versionCode})  ·  up to date",
+            color = FgDim,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+        )
+    }
+    if (state.updateBusy) {
+        val total = state.updateTotal
+        val pct = if (total > 0) "  ${state.updateBytes * 100 / total}%" else ""
+        Text("downloading$pct", color = Amber, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+    }
+    if (state.updateError != null) {
+        Text(state.updateError, color = Red, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        TextButton(onClick = onCheckUpdate) {
+            Text("check", color = FgDim, fontFamily = FontFamily.Monospace)
         }
-        if (state.updateBusy) {
-            val total = state.updateTotal
-            val pct = if (total > 0) "  ${state.updateBytes * 100 / total}%" else ""
-            Text("downloading$pct", color = Amber, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-        }
-        if (state.updateError != null) {
-            Text(state.updateError, color = Red, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = onCheckUpdate) {
-                Text("check", color = FgDim, fontFamily = FontFamily.Monospace)
-            }
-            if (state.updateReady && !state.updateBusy) {
-                Button(
-                    onClick = { onInstallUpdate(ctx) },
-                    colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Bg),
-                ) {
-                    Text("install ${state.hostApp?.versionName}", fontFamily = FontFamily.Monospace)
-                }
+        if (state.updateReady && !state.updateBusy) {
+            Button(
+                onClick = { onInstallUpdate(ctx) },
+                colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Bg),
+            ) {
+                Text("install ${state.hostApp?.versionName}", fontFamily = FontFamily.Monospace)
             }
         }
     }

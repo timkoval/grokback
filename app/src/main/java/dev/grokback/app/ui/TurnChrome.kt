@@ -152,9 +152,7 @@ fun ContextChip(
                 .padding(horizontal = 4.dp, vertical = 2.dp),
         )
         if (compactHint) {
-            TextButton(onClick = onCompact) {
-                Text("compact", color = Amber, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-            }
+            ChromeTap("compact", Amber, onClick = onCompact)
         }
     }
 }

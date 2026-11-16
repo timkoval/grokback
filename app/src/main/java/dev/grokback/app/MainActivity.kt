@@ -14,8 +14,13 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Text
 import dev.grokback.app.ui.FgDim
 import androidx.compose.material3.TextButton
@@ -36,8 +41,11 @@ import dev.grokback.app.ui.ArchiveScreen
 import dev.grokback.app.ui.KnowledgeScreen
 import dev.grokback.app.ui.BotRosterScreen
 import dev.grokback.app.ui.SessionListScreen
+import dev.grokback.app.ui.CoverSession
 import dev.grokback.app.ui.SessionScreen
 import dev.grokback.app.ui.SessionViewModel
+import dev.grokback.app.ui.Shell
+import dev.grokback.app.ui.rememberFormFactor
 import dev.grokback.app.ui.SettingsScreen
 import dev.grokback.app.ui.WorkstreamHomeGate
 import dev.grokback.app.ui.Bg
@@ -64,7 +72,13 @@ class MainActivity : FragmentActivity() {
                 ) { granted ->
                     if (granted) vm.startScan() else vm.cancelScan()
                 }
-                Box(Modifier.safeDrawingPadding().fillMaxSize().background(Bg)) {
+                val form = rememberFormFactor()
+                val inset = if (form.shell == Shell.Cover) {
+                    Modifier.windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout))
+                } else {
+                    Modifier.safeDrawingPadding()
+                }
+                Box(inset.fillMaxSize().background(Bg)) {
                     if (state.biometric && !state.unlocked) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             TextButton(onClick = { promptUnlock() }) {
@@ -155,7 +169,29 @@ class MainActivity : FragmentActivity() {
                             onInstallUpdate = vm::installHostApk,
                             onBack = vm::closeSettings,
                         )
-                        Screen.Session -> SessionScreen(
+                        Screen.Session -> if (form.shell == Shell.Cover) CoverSession(
+                            state = state,
+                            onComposer = vm::onComposer,
+                            onSend = vm::send,
+                            onCancel = vm::cancelTurn,
+                            onDecide = vm::decidePermission,
+                            onTogglePerm = vm::togglePermExpand,
+                            onFocusWorkstream = vm::focusWorkstream,
+                            onParallel = vm::startParallel,
+                            onBot = vm::beginBotDraft,
+                            onRoster = vm::openBots,
+                            onSettings = vm::openSettings,
+                            onInstallUpdate = vm::installHostApk,
+                            onVoice = vm::onVoiceFinal,
+                            onListenConsumed = vm::consumedListen,
+                            onHostAudio = vm::onHostAudio,
+                            onDecidePlan = vm::decidePlan,
+                            onAnswerQuestion = vm::answerQuestion,
+                            onCancelQuestion = vm::cancelQuestion,
+                            onLoadOlder = vm::loadOlder,
+                            onToggleTool = vm::toggleTool,
+                            onSpeakItem = vm::speakItem,
+                        ) else SessionScreen(
                             state = state,
                             onComposer = vm::onComposer,
                             onSend = vm::send,
@@ -183,6 +219,7 @@ class MainActivity : FragmentActivity() {
                             onBot = vm::beginBotDraft,
                             onRoster = vm::openBots,
                             onSettings = vm::openSettings,
+                            onInstallUpdate = vm::installHostApk,
                             onAttach = vm::queueAttachment,
                             onDropAttach = vm::dropAttachment,
                             onPinMcp = vm::pinMcp,
@@ -196,6 +233,8 @@ class MainActivity : FragmentActivity() {
                             onDecidePlan = vm::decidePlan,
                             onAnswerQuestion = vm::answerQuestion,
                             onCancelQuestion = vm::cancelQuestion,
+                            flexHingeTopPx = if (form.shell == Shell.Flex) form.hingeTopPx else 0,
+                            flexHingeHeightPx = if (form.shell == Shell.Flex) form.hingeHeightPx else 0,
                         )
                     }
                 }

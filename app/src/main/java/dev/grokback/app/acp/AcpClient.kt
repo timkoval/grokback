@@ -15,6 +15,7 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -44,6 +45,18 @@ sealed class AcpEvent {
     data class Connected(val protocolVersion: JsonElement, val agentName: String?) : AcpEvent()
     data class Disconnected(val reason: String) : AcpEvent()
     data class ProtocolError(val message: String) : AcpEvent()
+    data class PlanApprovalRequest(
+        val requestId: JsonElement,
+        val sessionId: String,
+        val toolCallId: String,
+        val planContent: String?,
+    ) : AcpEvent()
+    data class UserQuestionRequest(
+        val requestId: JsonElement,
+        val sessionId: String,
+        val toolCallId: String,
+        val questions: List<AskUserQ>,
+    ) : AcpEvent()
 }
 
 data class PermissionOptionWire(
@@ -137,14 +150,21 @@ class AcpClient {
         return request("initialize", params).asObject()
     }
 
-    suspend fun newSession(cwd: String, yoloMode: Boolean = false): NewSessionResult {
+    suspend fun newSession(
+        cwd: String,
+        yoloMode: Boolean = false,
+        agentProfile: String? = null,
+    ): NewSessionResult {
         val params = buildJsonObject {
             put("cwd", cwd)
             put("mcpServers", JsonArray(emptyList()))
-            if (yoloMode) {
+            if (yoloMode || !agentProfile.isNullOrBlank()) {
                 put(
                     "_meta",
-                    buildJsonObject { put("yoloMode", true) },
+                    buildJsonObject {
+                        if (yoloMode) put("yoloMode", true)
+                        if (!agentProfile.isNullOrBlank()) put("agentProfile", agentProfile)
+                    },
                 )
             }
         }
@@ -180,18 +200,25 @@ class AcpClient {
         ).asObject()
     }
 
-    suspend fun prompt(sessionId: String, text: String): JsonObject {
+    suspend fun prompt(
+        sessionId: String,
+        text: String,
+        extraBlocks: List<JsonObject> = emptyList(),
+    ): JsonObject {
         val params = buildJsonObject {
             put("sessionId", sessionId)
             put(
                 "prompt",
                 buildJsonArray {
-                    add(
-                        buildJsonObject {
-                            put("type", "text")
-                            put("text", text)
-                        },
-                    )
+                    extraBlocks.forEach { add(it) }
+                    if (text.isNotEmpty()) {
+                        add(
+                            buildJsonObject {
+                                put("type", "text")
+                                put("text", text)
+                            },
+                        )
+                    }
                 },
             )
         }
@@ -227,6 +254,16 @@ class AcpClient {
                 )
             }
         }
+        send(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", requestId)
+                put("result", result)
+            },
+        )
+    }
+
+    fun respondExt(requestId: JsonElement, result: JsonObject) {
         send(
             buildJsonObject {
                 put("jsonrpc", "2.0")
@@ -348,6 +385,18 @@ class AcpClient {
                     AcpEvent.PermissionRequest(id, sessionId, options, toolCall),
                 )
             }
+            method != null && id != null && id !is JsonNull && AcpExt.isExitPlan(method) -> {
+                val wire = ExtMethodParse.exitPlan(obj["params"]?.asObjectOrNull())
+                _events.tryEmit(
+                    AcpEvent.PlanApprovalRequest(id, wire.sessionId, wire.toolCallId, wire.planContent),
+                )
+            }
+            method != null && id != null && id !is JsonNull && AcpExt.isAskUser(method) -> {
+                val wire = ExtMethodParse.askUser(obj["params"]?.asObjectOrNull())
+                _events.tryEmit(
+                    AcpEvent.UserQuestionRequest(id, wire.sessionId, wire.toolCallId, wire.questions),
+                )
+            }
             method != null && id != null && id !is JsonNull -> {
                 rejectUnknownRequest(id, method)
             }
@@ -357,8 +406,7 @@ class AcpClient {
                 if (waiter == null) return
                 val error = obj["error"]?.asObjectOrNull()
                 if (error != null) {
-                    val message = error["message"]?.jsonPrimitive?.contentOrNull ?: "rpc error"
-                    waiter.completeExceptionally(AcpException(message))
+                    waiter.completeExceptionally(AcpException.fromRpc(error))
                 } else {
                     waiter.complete(obj["result"] ?: JsonNull)
                 }
@@ -393,4 +441,34 @@ class AcpClient {
     }
 }
 
-class AcpException(message: String) : Exception(message)
+class AcpException(
+    message: String,
+    val code: Int? = null,
+    val data: String? = null,
+) : Exception(message) {
+    val unknownSession: Boolean
+        get() {
+            val hay = listOfNotNull(data, message).joinToString(" ")
+            return hay.contains("unknown session", ignoreCase = true)
+        }
+
+    companion object {
+        fun fromRpc(error: JsonObject): AcpException {
+            val message = error["message"]?.jsonPrimitive?.contentOrNull ?: "rpc error"
+            val code = error["code"]?.jsonPrimitive?.intOrNull
+            val data = error["data"]?.let { el ->
+                when (el) {
+                    is JsonPrimitive -> el.contentOrNull ?: el.toString()
+                    is JsonNull -> null
+                    else -> el.toString()
+                }
+            }?.takeIf { it.isNotBlank() && it != "null" }
+            val shown = when {
+                data.isNullOrBlank() -> message
+                message.contains(data) -> message
+                else -> "$message · $data"
+            }
+            return AcpException(shown, code, data)
+        }
+    }
+}

@@ -1,0 +1,8 @@
+[Unit]
+Description=Grokback host (grok agent serve + grokback-bridge)
+Documentation=file:///home/tkoval/git-local/scrollback/host/systemd/README.md
+Wants=grok-agent.service grokback-bridge.service
+After=grok-agent.service grokback-bridge.service
+
+[Install]
+WantedBy=default.target

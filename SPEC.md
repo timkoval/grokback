@@ -12,7 +12,9 @@ This file is the source of truth. Implement in the order given under [Implementa
 
 ## 0. One-sentence product
 
-A native Android remote control for Grok Build sessions running on a host machine: list sessions, attach, stream a TUI-like scrollback, send prompts (including voice), approve tools, and preview HTML artifacts — without re-implementing the agent.
+A native Android remote control for Grok Build sessions running on a host machine: list sessions, attach, stream a TUI-like scrollback, send prompts (including voice), approve tools, and preview **host artifacts by MIME** — without re-implementing the agent.
+
+Hardware (KiCad), plots, docs, and builds are folders under the artifact index, not separate apps. Grok Build stays the brain; Grokback is the console.
 
 ---
 
@@ -22,13 +24,13 @@ A native Android remote control for Grok Build sessions running on a host machin
 2. Show **all** relevant Grok sessions on that host (active + recent), not just one attached PTY.
 3. Feel closer to the Grok Build TUI than to a consumer chat app, while remaining genuinely mobile-native (touch, voice, notifications, reconnect).
 4. Keep the **forked Grok Build agent** as the source of truth. The phone is a client. Custom *agent/shell* behavior (tools, skills, hooks, shell slash commands) must work as-is. Custom *pager-only* TUI commands will not appear unless we re-expose them.
-5. Support an HTML / artifact preview surface without leaving the app.
+5. Support an in-app **artifact console**: the bridge indexes `~/agent-artifacts/local/artifacts/<kind>/` and the phone opens files by MIME (HTML, SVG, images, markdown). Any listed file can be **saved to the phone** (Downloads/Grokback) or shared. In-app PDF viewer is later; download is the v1 path. KiCad is one `kind`, not the product.
 6. Pairing must be intentional and scoped. A phone must not become a full shell on the host by default.
 
 ## 2. Non-goals (v1)
 
 - Running the Grok Build agent *on* the phone.
-- Replacing the desktop TUI.
+- Replacing the Grok Build **pager** (`xai-grok-pager`). A sibling Grokback desktop TUI (ratatui, same ACP + bridge) is specified in §7.7.
 - Multi-user / team cloud product.
 - Full VT100 / PTY emulation as the default UI (optional later “raw terminal” pane).
 - Official xAI branding or claiming affiliation.
@@ -45,6 +47,7 @@ A native Android remote control for Grok Build sessions running on a host machin
 4. **Reconnect is a feature.** Agent keeps running when the phone sleeps. The client reattaches.
 5. **Approvals are first-class.** One-tap Approve / Deny / Always-this-session, with tool name, args, and paths visible.
 6. **Fork awareness.** Document which slash commands are shell-side vs pager-side. Prefer shell-side / skills for anything that must work on mobile.
+7. **Domain lives in skills, not in the app.** Firmware, CAD, sim, software — same ACP + artifact pipe. Do not fork a multi-agent desktop to get more viewers.
 
 ---
 
@@ -52,9 +55,9 @@ A native Android remote control for Grok Build sessions running on a host machin
 
 ```
 ┌─────────────────────────────────────────────┐
-│ Android: Grokback                         │
-│  Compose UI  │ ACP client  │ pairing store  │
-└──────────────────────┬──────────────────────┘
+│ Grokback client (Android Compose or tui/)   │
+│  ACP client  │ pairing store / tui.toml     │
+└──────────────────┬──────────────────────┘
                        │ WSS / WS (ACP JSON-RPC)
                        │ optional Tailscale / tunnel
 ┌──────────────────────▼──────────────────────┐
@@ -99,7 +102,7 @@ If a Herder API becomes available later, add an adapter. Do not block on it.
 - kotlinx.serialization for JSON-RPC
 - DataStore for pairing + settings
 - SpeechRecognizer (system) for v1 voice; swap later if quality is poor
-- WebView (restricted) for HTML artifacts
+- WebView (restricted) for HTML / SVG artifacts; `<img>` / Coil for rasters; `<pre>` for markdown/text
 - Foreground service for reconnect + permission notifications
 - Optional: accompanist / voyager for navigation
 
@@ -192,16 +195,17 @@ Layout top → bottom:
 4. Composer:
    - text field
    - `/` opens command palette
-   - `@` file mention if ACP/resource capability exists; otherwise skip in v1
+   - `@` pins a host MCP connector from `~/.grok/config.toml` into the next prompt (tools still run on the host)
    - mic button
    - send
 
 Tabs or pager on this screen (secondary):
 
 - **Transcript** (default)
-- **Artifacts** (HTML and other generated files)
 - **Plan** (if session has an ACP plan update)
 - **Info** (session id, cwd, model, permission mode)
+
+**Artifacts** is host-global chrome, not a session tab. Open it from the status bar (`art`, next to `set` / `list`). Tap `art` again to return to the transcript.
 
 ### 7.4 Command palette
 
@@ -228,17 +232,46 @@ Never auto-approve in the client unless the user set a client-side policy *and* 
 
 ### 7.6 Artifacts
 
-List files the bridge (or client heuristics) marked as previewable:
+The phone is a **MIME viewer**, not a CAD tool. Open the console from the session status bar (`art`, beside `set` / `list`). Group the list by **kind** (first path segment under the index root), not by file extension.
 
-- `*.html`, `*.htm`
-- maybe `*.svg`, images
-- later: mermaid / pdf
+Default kinds (create empty dirs on the host if missing):
 
-Tap HTML → in-app WebView:
+| Kind | Typical files |
+|------|----------------|
+| `kicad/` | schematic/PCB SVG+HTML |
+| `plots/` | charts, sim, PNG |
+| `docs/` | HTML/MD reports |
+| `builds/` | APK notes, logs, small previewable outputs (not huge binaries) |
 
-- JS allowed only for local artifact origin
-- No file:// across the whole disk — serve via bridge `GET /artifacts/{id}` with the pairing token
-- Open-in-browser overflow action
+Preview by MIME:
+
+| MIME | UI |
+|------|-----|
+| `text/html` | in-app WebView |
+| `image/svg+xml` | WebView or `<img>` |
+| `image/png` `image/jpeg` `image/gif` `image/webp` | image |
+| `text/markdown` `text/plain` | `<pre>` |
+| `application/pdf` | no in-app viewer yet; **save** to `Downloads/Grokback` or **share** / open in a PDF app |
+
+Rules:
+
+- JS allowed only for the local artifact origin
+- No `file://` across the disk — `GET /v1/artifacts/{urlencoded-path}` with the pairing token
+- Unknown MIME: show path + mime, do not crash
+- Save / share on every artifact (list row + preview). Save writes `Downloads/Grokback/<filename>` via MediaStore; share uses FileProvider. Tap the status line to open the saved file.
+
+### 7.7 Desktop TUI
+
+Crate `scrollback/tui`, binary **`grokback`**. Same ACP WebSocket + grokback-bridge HTTP as the phone. Same screens, chrome, and GrokNight palette. Not a fork of `xai-grok-pager`.
+
+- Loopback auto-pair from `~/.grok/bridge.token` + `GROK_AGENT_SECRET` (or bridge TOML). Remote: paste the same QR JSON the phone scans.
+- Always send `X-Grokback-Surface: desktop` (live cap 16).
+- `clientInfo.name = grokback-tui`.
+- Composer is modal (`i` insert, `Esc` normal) so status-bar keys do not type into the prompt.
+- Voice: host Whisper (`arecord` → `/v1/speech/transcribe`) and host Piper (`/v1/speech/speak` → `aplay`). Same Settings labels as the phone (speak, listen after speak, host whisper, host piper). `v` listen, `V` speak last. Artifacts: text in-pane; `w` saves to `~/Downloads/Grokback`; other MIME via `xdg-open`.
+- Do not restart `grok-agent.service` to ship the TUI. The bridge binary path stays `bridge/target/release/` (TUI is a separate crate, not a Cargo workspace member that would move the bridge artifact).
+
+See `tui/PARITY.md` and `tui/README.md`.
 
 ---
 
@@ -270,7 +303,7 @@ Follow ACP v1 (and accept v2 extras if the agent speaks them). Typical flow:
 
 ### 8.2 Prompt content
 
-v1: text only (+ optional image later if agent advertises image prompt capability).
+v1.1: text plus attachments. Images (jpeg/png/webp/gif, ≤3 MiB) go as ACP `image` content blocks. Larger images, video, and other files are `POST /v1/uploads` onto `~/life/inbox/` and referenced as `resource_link` plus a host path in the text block.
 
 Voice → text goes into the same composer; user edits before send unless they enabled “auto-send on final speech result”.
 
@@ -284,11 +317,11 @@ Voice → text goes into the same composer; user edits before send unless they e
 
 Safe extension patterns:
 
-- `_meta.grokback.artifact = { path, mime, title }`
+- `_meta.grokback.artifact = { path, mime, title, kind }`
 - custom methods `_grokback/sessions.list`, `_grokback/artifact.fetch` **only if we control the bridge**; do not require Grok upstream to implement them
 - ignore unknown enum variants (forward compatible)
 
-HTML preview must work **without** Grok protocol changes: watch tool write/edit results for html paths, or have the bridge scan the session workspace.
+Preview must work **without** Grok protocol changes: the bridge indexes the artifact root by kind + MIME; the client may also harvest tool write paths as a fallback.
 
 ---
 
@@ -304,8 +337,9 @@ GET  /v1/sessions                 # disk + live merge
 POST /v1/sessions                 # { cwd } → ensure agent + session/new
 POST /v1/sessions/{id}/attach    # returns { wsUrl, secret } or multiplexes ACP
 GET  /v1/sessions/{id}
-GET  /v1/artifacts?session=…
-GET  /v1/artifacts/{id}          # file bytes
+GET  /v1/artifacts?session=…     # host-global flat list (kind, relative, mime); not cwd-scoped
+GET  /v1/artifacts/index         # { root, kinds: [{name, count}], files: [...] }
+GET  /v1/artifacts/{id}          # file bytes (path urlencoded; must be under the index root)
 GET  /v1/pairing/qr
 POST /v1/pairing/approve
 ```
@@ -334,6 +368,40 @@ Discovery algorithm:
 4. Merge by session id; live beats disk for status.
 
 Do not upload session transcripts off-box.
+
+### Artifact index (domain-agnostic)
+
+The index is **host-global**, not per workstream or session cwd. `docs/cv-lane1/` PDFs are visible from Home the same as from a project chip. Grouping is by kind folder (`kicad/`, `docs/`, …). Do not filter the list by cwd basename.
+
+Default root, if `GROKBACK_ARTIFACTS_ROOT` / `artifacts_root` is unset:
+
+1. `~/agent-artifacts/local/artifacts` when that directory exists
+2. else `~/agent-artifacts`
+
+Layout:
+
+```
+~/agent-artifacts/local/artifacts/
+  kicad/     # KiCad SVG/HTML (scripts/publish_preview.sh)
+  plots/
+  docs/
+  builds/
+```
+
+`kind` is the first path segment under the root. The bridge mkdir’s the four default kinds on startup. Do not treat HTML as a privileged format — it is one MIME. Do not skip a directory named `builds` (that is a kind, not a toolchain `build/`).
+
+Each list row:
+
+```json
+{
+  "path": "/home/you/agent-artifacts/local/artifacts/kicad/usb_ldo_led/usb_ldo_led-sch.html",
+  "relative": "kicad/usb_ldo_led/usb_ldo_led-sch.html",
+  "kind": "kicad",
+  "mime": "text/html",
+  "title": "usb_ldo_led-sch.html",
+  "sessionId": "…"
+}
+```
 
 ---
 
@@ -401,7 +469,7 @@ Host(id, name, wsBaseUrl, createdAt)
 SessionRef(id, hostId, title, cwd, status, updatedAt, pendingPerm)
 TranscriptItem(id, sessionId, kind, createdAt, payload)
   kind: User | Assistant | Thought | Tool | Permission | System
-Artifact(id, sessionId, path, mime, title)
+Artifact(id, sessionId, path, mime, title, kind)
 ```
 
 Persistence: session list cache + last transcript window (e.g. 2k items) so rotate/reopen is instant. Authoritative history remains on the host.
@@ -425,7 +493,7 @@ Persistence: session list cache + last transcript window (e.g. 2k items) so rota
 ### v1.1
 
 - Host bridge with full session merge
-- Artifact tab + HTML WebView
+- Artifacts from the status bar (`art`), host-global, grouped by kind; preview by MIME (HTML/SVG/image/markdown); save/share to the phone
 - Command palette from AvailableCommand
 - Multi-host
 - Permission notifications
@@ -437,6 +505,7 @@ Persistence: session list cache + last transcript window (e.g. 2k items) so rota
 - SSH/mosh escape hatch
 - iOS
 - Custom `_meta` artifact channel
+- PDF in-app viewer; Gerber/STEP only if still wanted in-app (prefer host skills + SVG/HTML)
 - Forked pager commands ported to skills
 
 ---

@@ -75,6 +75,43 @@ class PairingStore(context: Context) {
         get() = prefs.getBoolean(KEY_AUTOSCROLL, true)
         set(value) { prefs.edit().putBoolean(KEY_AUTOSCROLL, value).apply() }
 
+    var ttsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_TTS, true)
+        set(value) { prefs.edit().putBoolean(KEY_TTS, value).apply() }
+
+    var ttsRate: Float
+        get() = prefs.getFloat(KEY_TTS_RATE, 0.95f)
+        set(value) { prefs.edit().putFloat(KEY_TTS_RATE, value).apply() }
+
+    var ttsVoice: String
+        get() = prefs.getString(KEY_TTS_VOICE, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_TTS_VOICE, value).apply() }
+
+    /** Host Whisper when the bridge has a model; otherwise Android SpeechRecognizer. */
+    var hostStt: Boolean
+        get() = prefs.getBoolean(KEY_HOST_STT, true)
+        set(value) { prefs.edit().putBoolean(KEY_HOST_STT, value).apply() }
+
+    var hostPiper: Boolean
+        get() = prefs.getBoolean(KEY_HOST_PIPER, true)
+        set(value) { prefs.edit().putBoolean(KEY_HOST_PIPER, value).apply() }
+
+    /** After TTS finishes a reply (or a permission prompt), arm the mic. Off = tap mic. */
+    var listenAfterSpeak: Boolean
+        get() = prefs.getBoolean(KEY_LISTEN_AFTER, false)
+        set(value) { prefs.edit().putBoolean(KEY_LISTEN_AFTER, value).apply() }
+
+    /** `workstreams` (home chip) is default; `sessions` is the old list. */
+    var homeMode: String
+        get() = prefs.getString(KEY_HOME_MODE, "workstreams") ?: "workstreams"
+        set(value) { prefs.edit().putString(KEY_HOME_MODE, value).apply() }
+
+    var homeWorkstreamId: String
+        get() = prefs.getString(KEY_HOME_WS, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_HOME_WS, value).apply() }
+
+    val workstreamsHome: Boolean get() = homeMode == "workstreams"
+
     fun loadCache(): List<CachedSession> {
         val raw = prefs.getString(KEY_CACHE, "[]") ?: "[]"
         return runCatching { json.decodeFromString<List<CachedSession>>(raw) }.getOrDefault(emptyList())
@@ -106,6 +143,14 @@ class PairingStore(context: Context) {
         private const val KEY_QUEUE = "queued_prompt"
         private const val KEY_AUTOSCROLL = "auto_scroll"
         private const val KEY_CACHE = "session_cache"
+        private const val KEY_HOME_MODE = "home_mode"
+        private const val KEY_HOME_WS = "home_workstream_id"
+        private const val KEY_TTS = "tts_enabled"
+        private const val KEY_TTS_RATE = "tts_rate"
+        private const val KEY_TTS_VOICE = "tts_voice"
+        private const val KEY_HOST_STT = "host_stt"
+        private const val KEY_HOST_PIPER = "host_piper"
+        private const val KEY_LISTEN_AFTER = "listen_after_speak"
     }
 }
 

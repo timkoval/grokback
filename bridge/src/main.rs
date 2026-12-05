@@ -1,12 +1,17 @@
 //! Thin host bridge for Grokback (SPEC §9).
-//! Lists `~/.grok/sessions`, hands back attach info, serves HTML artifacts.
+//! Lists `~/.grok/sessions`, hands back attach info, indexes host artifacts by kind + MIME.
 //! Does not embed xAI credentials.
 
-use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
-use axum::routing::{get, post};
+mod knowledge;
+mod plan;
+mod speech;
+mod workstreams;
+
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -49,7 +54,8 @@ struct Args {
     /// Public bridge HTTP URL for the phone (Tailscale Serve).
     #[arg(long, env = "GROKBACK_PAIR_BRIDGE")]
     pair_bridge: Option<String>,
-    /// Only list/serve files under this directory (default `~/agent-artifacts`).
+    /// Artifact index root. Default: `~/agent-artifacts/local/artifacts` if it
+    /// exists, else `~/agent-artifacts`. Kinds: kicad/, plots/, docs/, builds/.
     #[arg(long, env = "GROKBACK_ARTIFACTS_ROOT")]
     artifacts_root: Option<PathBuf>,
     /// APK the phone can self-update from (`GROKBACK_APK`). File or a directory
@@ -61,6 +67,18 @@ struct Args {
     apk_version_code: Option<i64>,
     #[arg(long, env = "GROKBACK_APK_VERSION_NAME")]
     apk_version_name: Option<String>,
+    /// `whisper-cli` binary for host STT.
+    #[arg(long, env = "GROKBACK_WHISPER_BIN")]
+    whisper_bin: Option<PathBuf>,
+    /// ggml Whisper model (`ggml-base.bin`).
+    #[arg(long, env = "GROKBACK_WHISPER_MODEL")]
+    whisper_model: Option<PathBuf>,
+    /// Piper TTS binary.
+    #[arg(long, env = "GROKBACK_PIPER_BIN")]
+    piper_bin: Option<PathBuf>,
+    /// Directory of Piper `.onnx` voices.
+    #[arg(long, env = "GROKBACK_PIPER_DIR")]
+    piper_dir: Option<PathBuf>,
 }
 
 /// On-disk config. CLI / env win over these keys. Never commit a filled copy.
@@ -80,6 +98,10 @@ struct FileConfig {
     apk: Option<PathBuf>,
     apk_version_code: Option<i64>,
     apk_version_name: Option<String>,
+    whisper_bin: Option<PathBuf>,
+    whisper_model: Option<PathBuf>,
+    piper_bin: Option<PathBuf>,
+    piper_dir: Option<PathBuf>,
 }
 
 struct Settings {
@@ -95,21 +117,29 @@ struct Settings {
     apk: Option<PathBuf>,
     apk_version_code: Option<i64>,
     apk_version_name: Option<String>,
+    whisper_bin: Option<PathBuf>,
+    whisper_model: Option<PathBuf>,
+    piper_bin: Option<PathBuf>,
+    piper_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
-struct App {
-    token: String,
-    agent_ws: String,
-    agent_secret: String,
-    grok_home: PathBuf,
-    host_name: String,
-    pair_ws: String,
-    pair_bridge: String,
-    artifacts_root: PathBuf,
+pub(crate) struct App {
+    pub(crate) token: String,
+    pub(crate) agent_ws: String,
+    pub(crate) agent_secret: String,
+    pub(crate) grok_home: PathBuf,
+    pub(crate) host_name: String,
+    pub(crate) pair_ws: String,
+    pub(crate) pair_bridge: String,
+    pub(crate) artifacts_root: PathBuf,
     apk: Option<PathBuf>,
     apk_version_code: Option<i64>,
     apk_version_name: Option<String>,
+    pub(crate) whisper_bin: PathBuf,
+    pub(crate) whisper_model: PathBuf,
+    pub(crate) piper_bin: PathBuf,
+    pub(crate) piper_dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -144,10 +174,14 @@ struct NewSessionBody {
 #[derive(Deserialize)]
 struct ArtifactQuery {
     session: Option<String>,
+    /// Ignored. Kept so older phones that still send cwd basename keep working.
+    /// The index is host-global (kind folders), not per workstream/cwd.
+    #[allow(dead_code)]
+    project: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct UpdatesQuery {
+pub(crate) struct UpdatesQuery {
     /// Byte offset into updates.jsonl. `-1` or omitted = jump to EOF (live follow).
     after: Option<i64>,
     /// Return a page of events whose last byte is <= this offset (older history).
@@ -212,10 +246,14 @@ fn merge_settings(args: Args, file: FileConfig) -> Settings {
         apk: pick(args.apk, file.apk),
         apk_version_code: pick(args.apk_version_code, file.apk_version_code),
         apk_version_name: pick(args.apk_version_name, file.apk_version_name),
+        whisper_bin: pick(args.whisper_bin, file.whisper_bin),
+        whisper_model: pick(args.whisper_model, file.whisper_model),
+        piper_bin: pick(args.piper_bin, file.piper_bin),
+        piper_dir: pick(args.piper_dir, file.piper_dir),
     }
 }
 
-fn dirs_home() -> PathBuf {
+pub(crate) fn dirs_home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -229,7 +267,10 @@ fn authorized(headers: &HeaderMap, expected: &str) -> bool {
         .is_some_and(|t| t == expected)
 }
 
-async fn require_auth(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<(), StatusCode> {
+pub(crate) async fn require_auth(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<(), StatusCode> {
     if authorized(&headers, &app.token) {
         Ok(())
     } else {
@@ -237,11 +278,141 @@ async fn require_auth(State(app): State<Arc<App>>, headers: HeaderMap) -> Result
     }
 }
 
+fn load_or_create_token(configured: Option<&str>, grok: &FsPath) -> String {
+    if let Some(t) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return t.to_string();
+    }
+    let path = grok.join("bridge.token");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let t = existing.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    let t = uuid::Uuid::new_v4().to_string().replace('-', "");
+    let _ = std::fs::create_dir_all(grok);
+    let _ = std::fs::write(&path, format!("{t}\n"));
+    t
+}
+
+fn parse_mcp_servers(toml_text: &str) -> Vec<serde_json::Value> {
+    let v: toml::Value = toml::from_str(toml_text).unwrap_or(toml::Value::Table(Default::default()));
+    let Some(tbl) = v.get("mcp_servers").and_then(|x| x.as_table()) else {
+        return vec![];
+    };
+    let mut out: Vec<_> = tbl
+        .iter()
+        .map(|(name, spec)| {
+            let enabled = spec.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+            let command = spec.get("command").and_then(|x| x.as_str());
+            let url = spec.get("url").and_then(|x| x.as_str());
+            serde_json::json!({
+                "name": name,
+                "enabled": enabled,
+                "command": command,
+                "url": url,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.get("name")
+            .and_then(|x| x.as_str())
+            .cmp(&b.get("name").and_then(|x| x.as_str()))
+    });
+    out
+}
+
+async fn list_mcp(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    let path = app.grok_home.join("config.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    Ok(Json(parse_mcp_servers(&text)))
+}
+
 async fn health(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
         "apk": inspect_apk(app.as_ref()).is_some(),
+        "whisper": speech::available(app.as_ref()),
+        "whisperModel": if speech::available(app.as_ref()) {
+            speech::model_label(app.as_ref())
+        } else {
+            String::new()
+        },
+        "piper": speech::piper_available(app.as_ref()),
+        "piperVoice": if speech::piper_available(app.as_ref()) {
+            speech::piper_label(app.as_ref())
+        } else {
+            String::new()
+        },
     }))
+}
+
+fn life_root() -> PathBuf {
+    if let Ok(p) = std::env::var("GROKBACK_LIFE_ROOT") {
+        let t = p.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())).join("life")
+}
+
+fn safe_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        "file".into()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+async fn upload(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_auth(State(app.clone()), headers.clone()).await?;
+    const MAX: usize = 64 * 1024 * 1024;
+    if body.len() > MAX {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    if body.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let name = headers
+        .get("x-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("file");
+    let mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let inbox = life_root().join("inbox");
+    std::fs::create_dir_all(&inbox).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let ts = chrono::Utc::now().timestamp();
+    let dest = inbox.join(format!("{}-{}", ts, safe_filename(name)));
+    std::fs::write(&dest, &body).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({
+        "path": dest.to_string_lossy(),
+        "name": dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        "mime": mime,
+        "size": body.len(),
+    })))
 }
 
 fn read_sessions(app: &App) -> Vec<SessionObj> {
@@ -365,10 +536,76 @@ async fn get_session(
         .ok_or(StatusCode::NOT_FOUND)
 }
 
+async fn session_plan(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<plan::PlanSnapshot>, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    let jsonl = session_jsonl(&app, &id).ok_or(StatusCode::NOT_FOUND)?;
+    let dir = jsonl.parent().ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(plan::snapshot(dir)))
+}
+
+const DOMAIN_KINDS: &[&str] = &["kicad", "plots", "docs", "builds"];
+
+const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    ".git",
+    ".gradle",
+    "__pycache__",
+    ".venv",
+];
+
 fn artifacts_root(override_path: Option<&PathBuf>) -> PathBuf {
-    override_path
-        .cloned()
-        .unwrap_or_else(|| dirs_home().join("agent-artifacts"))
+    if let Some(p) = override_path {
+        return p.clone();
+    }
+    let home = dirs_home();
+    let local = home.join("agent-artifacts").join("local").join("artifacts");
+    if local.is_dir() {
+        local
+    } else {
+        home.join("agent-artifacts")
+    }
+}
+
+fn ensure_domain_dirs(root: &FsPath) {
+    for kind in DOMAIN_KINDS {
+        let _ = std::fs::create_dir_all(root.join(kind));
+    }
+}
+
+fn is_previewable_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "html"
+            | "htm"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "md"
+            | "txt"
+            | "pdf"
+    )
+}
+
+fn relative_under(root: &FsPath, path: &FsPath) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
+fn kind_of(relative: &str) -> String {
+    relative
+        .split('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("other")
+        .to_string()
 }
 
 fn under_root(root: &FsPath, path: &FsPath) -> bool {
@@ -381,25 +618,22 @@ fn under_root(root: &FsPath, path: &FsPath) -> bool {
     p.starts_with(root)
 }
 
-fn list_previewable(root: &FsPath) -> Vec<(String, PathBuf)> {
+struct ArtifactFile {
+    path: PathBuf,
+    relative: String,
+    kind: String,
+}
+
+fn list_previewable(root: &FsPath) -> Vec<ArtifactFile> {
     if !root.is_dir() {
         return Vec::new();
     }
-    let skip = [
-        "node_modules",
-        "target",
-        ".git",
-        "build",
-        ".gradle",
-        "__pycache__",
-        ".venv",
-    ];
     WalkDir::new(root)
         .max_depth(10)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
-            !skip.iter().any(|s| name == *s)
+            !SKIP_DIRS.iter().any(|s| name == *s)
         })
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
@@ -408,18 +642,45 @@ fn list_previewable(root: &FsPath) -> Vec<(String, PathBuf)> {
                 .extension()
                 .and_then(|x| x.to_str())
                 .map(|ext| ext.to_ascii_lowercase())
-                .is_some_and(|ext| {
-                    matches!(
-                        ext.as_str(),
-                        "html" | "htm" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp"
-                    )
-                })
+                .is_some_and(|ext| is_previewable_ext(&ext))
         })
-        .map(|e| {
+        .filter_map(|e| {
             let p = e.path().to_path_buf();
-            (p.to_string_lossy().to_string(), p)
+            let relative = relative_under(root, &p)?;
+            let kind = kind_of(&relative);
+            Some(ArtifactFile {
+                path: p,
+                relative,
+                kind,
+            })
         })
-        .take(200)
+        .take(400)
+        .collect()
+}
+
+fn artifact_json(f: &ArtifactFile, session_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": f.path.to_string_lossy(),
+        "sessionId": session_id,
+        "path": f.path.to_string_lossy(),
+        "relative": f.relative,
+        "kind": f.kind,
+        "mime": mime_of(&f.path),
+        "title": f.path.file_name().and_then(|n| n.to_str()).unwrap_or("artifact"),
+    })
+}
+
+fn kinds_summary(files: &[ArtifactFile]) -> Vec<serde_json::Value> {
+    let mut counts: std::collections::BTreeMap<String, usize> = DOMAIN_KINDS
+        .iter()
+        .map(|k| ((*k).to_string(), 0usize))
+        .collect();
+    for f in files {
+        *counts.entry(f.kind.clone()).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(name, count)| serde_json::json!({ "name": name, "count": count }))
         .collect()
 }
 
@@ -431,26 +692,45 @@ async fn list_artifacts(
     require_auth(State(app.clone()), headers).await?;
     let sid = q.session.unwrap_or_default();
     let items = list_previewable(&app.artifacts_root)
-        .into_iter()
-        .map(|(id, p)| {
-            serde_json::json!({
-                "id": id,
-                "sessionId": sid,
-                "path": p.to_string_lossy(),
-                "mime": mime_of(&p),
-                "title": p.file_name().and_then(|n| n.to_str()).unwrap_or("artifact"),
-            })
-        })
+        .iter()
+        .map(|f| artifact_json(f, &sid))
         .collect();
     Ok(Json(items))
 }
 
+async fn artifacts_index(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(q): Query<ArtifactQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    require_auth(State(app.clone()), headers).await?;
+    let sid = q.session.unwrap_or_default();
+    let files: Vec<_> = list_previewable(&app.artifacts_root);
+    let kinds = kinds_summary(&files);
+    let listed: Vec<_> = files.iter().map(|f| artifact_json(f, &sid)).collect();
+    Ok(Json(serde_json::json!({
+        "root": app.artifacts_root.to_string_lossy(),
+        "kinds": kinds,
+        "files": listed,
+    })))
+}
+
 fn mime_of(p: &FsPath) -> &'static str {
-    match p.extension().and_then(|e| e.to_str()) {
+    match p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
         Some("html") | Some("htm") => "text/html",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("md") => "text/markdown",
+        Some("txt") => "text/plain",
+        Some("pdf") => "application/pdf",
         _ => "application/octet-stream",
     }
 }
@@ -473,8 +753,30 @@ async fn get_artifact(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_of(&path))
+        .header(header::CONTENT_DISPOSITION, content_disposition(&path))
+        .header(header::CONTENT_LENGTH, bytes.len())
         .body(Body::from(bytes))
         .unwrap())
+}
+
+fn content_disposition(path: &FsPath) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let ascii: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii = ascii.trim_matches(|c| c == '_' || c == '.');
+    let ascii = if ascii.is_empty() { "artifact" } else { ascii };
+    format!("attachment; filename=\"{ascii}\"")
 }
 
 fn inspect_apk(app: &App) -> Option<ApkInfo> {
@@ -656,7 +958,7 @@ fn print_pairing_qr(app: &App) {
     eprintln!("pair bridge: {}", app.pair_bridge);
 }
 
-fn session_jsonl(app: &App, id: &str) -> Option<PathBuf> {
+pub(crate) fn session_jsonl(app: &App, id: &str) -> Option<PathBuf> {
     let root = app.grok_home.join("sessions");
     WalkDir::new(root)
         .max_depth(4)
@@ -742,7 +1044,7 @@ fn is_transcript_params(params: &serde_json::Value) -> bool {
         .unwrap_or("");
     matches!(
         kind,
-        "user_message_chunk" | "agent_message_chunk" | "turn_completed"
+        "user_message_chunk" | "agent_message_chunk" | "turn_completed" | "plan"
     )
 }
 
@@ -808,6 +1110,10 @@ fn page_before(
     }
 }
 
+pub(crate) fn empty_updates() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "start": 0, "after": 0, "events": [] }))
+}
+
 async fn tail_updates(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -815,11 +1121,16 @@ async fn tail_updates(
     Query(q): Query<UpdatesQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     require_auth(State(app.clone()), headers).await?;
-    let empty = || {
-        Json(serde_json::json!({ "start": 0, "after": 0, "events": [] }))
-    };
-    let Some(path) = session_jsonl(&app, &id) else {
-        return Ok(empty());
+    session_updates_page(&app, &id, &q)
+}
+
+pub(crate) fn session_updates_page(
+    app: &App,
+    id: &str,
+    q: &UpdatesQuery,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let Some(path) = session_jsonl(app, id) else {
+        return Ok(empty_updates());
     };
     let mut file = std::fs::File::open(&path).map_err(|_| StatusCode::NOT_FOUND)?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -878,12 +1189,9 @@ async fn main() {
         .map(|p| load_file_config(p))
         .unwrap_or_default();
     let settings = merge_settings(args, file);
-    let token = settings
-        .token
-        .clone()
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string().replace('-', ""));
-    let agent_secret = settings.agent_secret.clone().unwrap_or_default();
     let grok = grok_home(settings.grok_home.as_ref());
+    let token = load_or_create_token(settings.token.as_deref(), &grok);
+    let agent_secret = settings.agent_secret.clone().unwrap_or_default();
     let pair_ws = settings
         .pair_ws
         .clone()
@@ -893,6 +1201,11 @@ async fn main() {
         .clone()
         .unwrap_or_else(|| format!("http://{}", settings.bind));
     let artifacts = artifacts_root(settings.artifacts_root.as_ref());
+    ensure_domain_dirs(&artifacts);
+    let whisper_bin = speech::resolve_bin(settings.whisper_bin.clone());
+    let whisper_model = speech::resolve_model(settings.whisper_model.clone(), &grok);
+    let piper_bin = speech::resolve_piper_bin(settings.piper_bin.clone());
+    let piper_dir = speech::resolve_piper_dir(settings.piper_dir.clone(), &grok);
     let app = Arc::new(App {
         token: token.clone(),
         agent_ws: settings.agent_ws.clone(),
@@ -905,6 +1218,10 @@ async fn main() {
         apk: settings.apk.clone(),
         apk_version_code: settings.apk_version_code,
         apk_version_name: settings.apk_version_name.clone(),
+        whisper_bin,
+        whisper_model,
+        piper_bin,
+        piper_dir,
     });
 
     let router = Router::new()
@@ -913,12 +1230,65 @@ async fn main() {
         .route("/v1/sessions/{id}", get(get_session))
         .route("/v1/sessions/{id}/attach", post(attach))
         .route("/v1/sessions/{id}/updates", get(tail_updates))
+        .route("/v1/sessions/{id}/plan", get(session_plan))
+        .route("/v1/workstreams", get(workstreams::list).post(workstreams::create))
+        .route("/v1/bots", get(workstreams::list_bots).post(workstreams::create_bot))
+        .route(
+            "/v1/workstreams/home/bootstrap",
+            post(workstreams::bootstrap_home),
+        )
+        .route("/v1/workstreams/home", get(workstreams::get_home))
+        .route(
+            "/v1/workstreams/{id}/parallel",
+            post(workstreams::parallel),
+        )
+        .route("/v1/workstreams/{id}/attach", post(workstreams::attach))
+        .route("/v1/workstreams/{id}/archive", post(workstreams::archive))
+        .route("/v1/workstreams/{id}/activate", post(workstreams::activate))
+        .route(
+            "/v1/workstreams/{id}/routines",
+            get(workstreams::list_routines).post(workstreams::create_routine),
+        )
+        .route("/v1/routines/due", get(workstreams::due_routines))
+        .route("/v1/routines/{rid}/claim", post(workstreams::claim_routine))
+        .route(
+            "/v1/routines/{rid}/complete",
+            post(workstreams::complete_routine),
+        )
+        .route("/v1/routines/{rid}/pause", post(workstreams::pause_routine))
+        .route(
+            "/v1/workstreams/{id}/heartbeat",
+            post(workstreams::heartbeat),
+        )
+        .route("/v1/workstreams/{id}/updates", get(workstreams::updates))
+        .route(
+            "/v1/workstreams/{id}",
+            patch(workstreams::patch).get(workstreams::get_one),
+        )
+        .route("/v1/archives", get(workstreams::archives))
+        .route("/v1/knowledge/search", get(knowledge::search_http))
+        .route("/v1/knowledge/topics", get(knowledge::topics_http))
+        .route("/v1/knowledge/window", get(knowledge::window_http))
+        .route("/v1/mcp", get(list_mcp))
+        .route(
+            "/v1/uploads",
+            post(upload).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/v1/artifacts", get(list_artifacts))
+        .route("/v1/artifacts/index", get(artifacts_index))
         .route("/v1/artifacts/{id}", get(get_artifact))
         .route("/v1/pairing/qr", get(pairing_qr))
         .route("/v1/pairing/approve", post(pairing_approve))
         .route("/v1/app/latest", get(app_latest))
         .route("/v1/app/apk", get(app_apk))
+        .route(
+            "/v1/speech/transcribe",
+            post(speech::transcribe).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/speech/speak",
+            post(speech::speak).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .with_state(app.clone());
 
     let listener = tokio::net::TcpListener::bind(settings.bind)
@@ -939,7 +1309,34 @@ async fn main() {
         ),
         None => eprintln!("apk: (none · pass --apk to enable phone self-update)"),
     }
+    if speech::available(app.as_ref()) {
+        eprintln!(
+            "whisper: {}  {}",
+            app.whisper_bin.display(),
+            app.whisper_model.display()
+        );
+    } else {
+        eprintln!(
+            "whisper: (none · set GROKBACK_WHISPER_BIN + ggml model under ~/.grok/whisper)"
+        );
+    }
+    if speech::piper_available(app.as_ref()) {
+        eprintln!(
+            "piper: {}  {}",
+            app.piper_bin.display(),
+            app.piper_dir.display()
+        );
+    } else {
+        eprintln!("piper: (none · set GROKBACK_PIPER_BIN + voices under ~/.grok/piper)");
+    }
     print_pairing_qr(app.as_ref());
+    let ticker_app = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            workstreams::tick(ticker_app.clone()).await;
+        }
+    });
     axum::serve(listener, router).await.expect("serve");
 }
 
@@ -987,10 +1384,69 @@ apk = "/tmp/app-debug.apk"
             apk: None,
             apk_version_code: None,
             apk_version_name: None,
+            whisper_bin: None,
+            whisper_model: None,
+            piper_bin: None,
+            piper_dir: None,
         };
         let s = merge_settings(args, file);
         assert_eq!(s.host_name, "from-cli");
         assert_eq!(s.bind, "0.0.0.0:7429".parse().unwrap());
+    }
+
+    #[test]
+    fn kind_is_first_path_segment() {
+        assert_eq!(kind_of("kicad/usb/sch.html"), "kicad");
+        assert_eq!(kind_of("plots/foo.png"), "plots");
+        assert_eq!(kind_of("readme.md"), "readme.md");
+    }
+
+    #[test]
+    fn mime_covers_console_types() {
+        assert_eq!(mime_of(FsPath::new("a.html")), "text/html");
+        assert_eq!(mime_of(FsPath::new("a.svg")), "image/svg+xml");
+        assert_eq!(mime_of(FsPath::new("a.md")), "text/markdown");
+        assert_eq!(mime_of(FsPath::new("a.pdf")), "application/pdf");
+        assert_eq!(mime_of(FsPath::new("a.bin")), "application/octet-stream");
+    }
+
+    #[test]
+    fn content_disposition_is_quoted_ascii() {
+        assert_eq!(
+            content_disposition(FsPath::new("docs/Tim_Koval_Geotab_Cover.pdf")),
+            "attachment; filename=\"Tim_Koval_Geotab_Cover.pdf\""
+        );
+        assert_eq!(
+            content_disposition(FsPath::new("a/resume v2.pdf")),
+            "attachment; filename=\"resume_v2.pdf\""
+        );
+    }
+
+    #[test]
+    fn list_previewable_indexes_builds_not_skipped() {
+        let root = std::env::temp_dir().join(format!(
+            "grokback-art-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("builds")).unwrap();
+        std::fs::create_dir_all(root.join("kicad").join("board")).unwrap();
+        std::fs::write(root.join("builds").join("note.md"), "ok").unwrap();
+        std::fs::write(root.join("kicad").join("board").join("sch.html"), "<p>").unwrap();
+        std::fs::write(root.join("kicad").join("board").join("skip.bin"), [0u8]).unwrap();
+        let files = list_previewable(&root);
+        std::fs::remove_dir_all(&root).ok();
+        let rels: Vec<_> = files.iter().map(|f| f.relative.as_str()).collect();
+        assert!(rels.contains(&"builds/note.md"));
+        assert!(rels.contains(&"kicad/board/sch.html"));
+        assert!(!rels.iter().any(|r| r.ends_with("skip.bin")));
+        assert_eq!(
+            files.iter().find(|f| f.relative == "builds/note.md").unwrap().kind,
+            "builds"
+        );
     }
 
     #[test]
@@ -1080,6 +1536,45 @@ apk = "/tmp/app-debug.apk"
         let rows = read_rows(&mut file, mid, offsets[3]).unwrap();
         let page = page_from_rows(rows, false, 250);
         assert_eq!(event_text(&page), vec!["next"]);
+    }
+
+    #[test]
+    fn upload_filename_strips_paths() {
+        assert_eq!(safe_filename("../../etc/passwd"), "passwd");
+        assert_eq!(safe_filename("my photo!.jpg"), "my_photo_.jpg");
+        assert_eq!(safe_filename(""), "file");
+    }
+
+    #[test]
+    fn bridge_token_persists_on_disk() {
+        let dir = std::env::temp_dir().join(format!("gb-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = load_or_create_token(None, &dir);
+        let b = load_or_create_token(None, &dir);
+        assert_eq!(a, b);
+        assert_eq!(load_or_create_token(Some("fixed"), &dir), "fixed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_mcp_servers_from_grok_toml() {
+        let toml = r#"
+[mcp_servers.playwright]
+command = "npx"
+enabled = false
+[mcp_servers.browser]
+command = "npx"
+[mcp_servers.remote]
+url = "https://example/mcp"
+"#;
+        let rows = parse_mcp_servers(toml);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["name"], "browser");
+        assert_eq!(rows[0]["enabled"], true);
+        assert_eq!(rows[1]["name"], "playwright");
+        assert_eq!(rows[1]["enabled"], false);
+        assert_eq!(rows[2]["url"], "https://example/mcp");
     }
 }
 

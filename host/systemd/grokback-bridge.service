@@ -1,0 +1,21 @@
+[Unit]
+Description=Grokback HTTP bridge
+Documentation=file:///home/tkoval/git-local/scrollback/host/systemd/README.md
+PartOf=grokback.target
+After=network-online.target grok-agent.service
+Wants=network-online.target grok-agent.service
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/grokback/env
+Environment=HOME=%h
+Environment=GROK_HOME=%h/.grok
+WorkingDirectory=%h/git-local/scrollback/bridge
+ExecStart=%h/git-local/scrollback/bridge/target/release/grokback-bridge --config %h/git-local/scrollback/bridge/grokback-bridge.toml --agent-ws ws://127.0.0.1:2419
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=grokback.target

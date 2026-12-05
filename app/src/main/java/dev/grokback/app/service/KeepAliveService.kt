@@ -17,6 +17,9 @@ import dev.grokback.app.MainActivity
  * Does not kill the host agent when the UI is backgrounded.
  */
 class KeepAliveService : Service() {
+    private var workstreamId: String? = null
+    private var acpSessionId: String? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -32,20 +35,29 @@ class KeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Grokback attached"
+        workstreamId = intent?.getStringExtra(EXTRA_WS) ?: workstreamId
+        acpSessionId = intent?.getStringExtra(EXTRA_ACP) ?: acpSessionId
+        val high = intent?.getBooleanExtra(EXTRA_HIGH, false) == true
+        if (high) ensurePermChannel()
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, notification(text))
+        nm.notify(if (high) PERM_ID else NOTIF_ID, notification(text, high))
         return START_STICKY
     }
 
-    private fun notification(text: String): Notification {
+    private fun notification(text: String, high: Boolean = false): Notification {
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+            workstreamId?.let { putExtra("workstreamId", it) }
+            acpSessionId?.let { putExtra("acpSessionId", it) }
+        }
         val launch = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val b = if (Build.VERSION.SDK_INT >= 26) {
-            Notification.Builder(this, CHANNEL)
+            Notification.Builder(this, if (high) CHANNEL_PERM else CHANNEL)
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
@@ -66,13 +78,36 @@ class KeepAliveService : Service() {
         )
     }
 
+    private fun ensurePermChannel() {
+        if (Build.VERSION.SDK_INT < 26) return
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_PERM, "Permissions", NotificationManager.IMPORTANCE_HIGH),
+        )
+    }
+
     companion object {
         private const val CHANNEL = "grokback-session"
+        private const val CHANNEL_PERM = "grokback-perm"
         private const val NOTIF_ID = 7
+        private const val PERM_ID = 8
         const val EXTRA_TEXT = "text"
+        const val EXTRA_WS = "workstreamId"
+        const val EXTRA_ACP = "acpSessionId"
+        const val EXTRA_HIGH = "high"
 
-        fun start(ctx: Context, text: String) {
-            val i = Intent(ctx, KeepAliveService::class.java).putExtra(EXTRA_TEXT, text)
+        fun start(
+            ctx: Context,
+            text: String,
+            workstreamId: String? = null,
+            acpSessionId: String? = null,
+            high: Boolean = false,
+        ) {
+            val i = Intent(ctx, KeepAliveService::class.java)
+                .putExtra(EXTRA_TEXT, text)
+                .putExtra(EXTRA_HIGH, high)
+            workstreamId?.let { i.putExtra(EXTRA_WS, it) }
+            acpSessionId?.let { i.putExtra(EXTRA_ACP, it) }
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }
 
